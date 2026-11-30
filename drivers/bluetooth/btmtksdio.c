@@ -1496,6 +1496,7 @@ static void btmtksdio_remove(struct sdio_func *func)
 
 	/* Be consistent the state in btmtksdio_probe */
 	pm_runtime_get_noresume(bdev->dev);
+	device_init_wakeup(bdev->dev, false);
 
 	sdio_set_drvdata(func, NULL);
 	hci_unregister_dev(hdev);
