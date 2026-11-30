@@ -4122,6 +4122,20 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/iio/light/avago,apds9300.yaml
 F:	drivers/iio/light/apds9306.c
 
+AVAILINK AVL6381 DVB FRONTEND DRIVER
+M:	Xiaodong Ni <nxiaodong520@gmail.com>
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	drivers/media/dvb-frontends/avl6381*
+
+AVAILINK AVL6381 USB RECEIVER DRIVER
+M:	Xiaodong Ni <nxiaodong520@gmail.com>
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	drivers/media/usb/dvb-usb-v2/avl6381-usb.c
+
 AVIA HX711 ANALOG DIGITAL CONVERTER IIO DRIVER
 M:	Andreas Klinger <ak@it-klinger.de>
 L:	linux-iio@vger.kernel.org
@@ -8373,6 +8387,15 @@ T:	git https://gitlab.freedesktop.org/drm/misc/kernel.git
 F:	Documentation/devicetree/bindings/display/hisilicon/
 F:	drivers/gpu/drm/hisilicon/
 
+DRM DRIVERS FOR HISILICON HISTB
+M:	hiper25 <whydonit@gmail.com>
+L:	dri-devel@lists.freedesktop.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/display/hisilicon/hisilicon,hi3798*.yaml
+F:	drivers/gpu/drm/bridge/hisilicon/
+F:	drivers/gpu/drm/hisilicon/histb/
+F:	include/drm/bridge/histb-hdmi.h
+
 DRM DRIVERS FOR LIMA
 M:	Qiang Yu <yuq825@gmail.com>
 L:	dri-devel@lists.freedesktop.org
@@ -9116,6 +9139,12 @@ L:	linux-can@vger.kernel.org
 S:	Maintained
 F:	Documentation/networking/device_drivers/can/can327.rst
 F:	drivers/net/can/can327.c
+
+EM28XX DTMB USB RECEIVER DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	drivers/media/usb/dvb-usb-v2/em28xx-dtmb*
 
 EM28XX VIDEO4LINUX DRIVER
 M:	Mauro Carvalho Chehab <mchehab@kernel.org>
@@ -10590,6 +10619,17 @@ GOCONTROLL MODULINE MODULE SLOT
 M:	Maud Spierings <maudspierings@gocontroll.com>
 S:	Maintained
 F:	Documentation/devicetree/bindings/connector/gocontroll,moduline-module-slot.yaml
+GOKE GK6323V100C SUPPORT
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-arm-kernel@lists.infradead.org
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/arm/goke.yaml
+F:	Documentation/devicetree/bindings/clock/goke,gk6323v100c-crg.yaml
+F:	Documentation/devicetree/bindings/net/goke,gk6323v100c-femac.yaml
+F:	Documentation/devicetree/bindings/phy/goke,gk6323v100c-usb2-phy.yaml
+F:	arch/arm64/boot/dts/goke/
+F:	drivers/media/platform/hisilicon/gk-vdec/
 
 GOODIX TOUCHSCREEN
 M:	Hans de Goede <hansg@kernel.org>
@@ -10978,6 +11018,12 @@ L:	linux-parisc@vger.kernel.org
 S:	Maintained
 F:	sound/parisc/harmony.*
 
+HDIC HD2312 USB RECEIVER DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	drivers/media/usb/dvb-usb-v2/hd2312.[ch]
+
 HDPVR USB VIDEO ENCODER DRIVER
 M:	Hans Verkuil <hverkuil@kernel.org>
 L:	linux-media@vger.kernel.org
@@ -11244,6 +11290,72 @@ F:	Documentation/ABI/testing/debugfs-hisi-hpre
 F:	drivers/crypto/hisilicon/hpre/hpre.h
 F:	drivers/crypto/hisilicon/hpre/hpre_crypto.c
 F:	drivers/crypto/hisilicon/hpre/hpre_main.c
+
+HISILICON HI3798CV200 SMART CARD INTERFACE DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-serial@vger.kernel.org
+S:	Maintained
+F:	Documentation/ABI/testing/sysfs-driver-hi3798cv200-sci
+F:	Documentation/devicetree/bindings/serial/hisilicon,hi3798cv200-sci.yaml
+F:	drivers/tty/serial/hi3798cv200-sci.c
+
+HISILICON HISTB MEDIA SMMU
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	drivers/media/platform/hisilicon/histb-media-smmu.[ch]
+
+HISILICON HISTB JPEG DECODER DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/hisilicon,hi3798-jpgd.yaml
+F:	drivers/media/platform/hisilicon/histb-jpgd.c
+
+HISILICON HISTB JPEG ENCODER DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/hisilicon,hi3798cv200-jpge.yaml
+F:	drivers/media/platform/hisilicon/histb-jpge.c
+
+HISILICON HISTB PNG DECODER DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/hisilicon,hi3798mv310-png.yaml
+F:	drivers/media/platform/hisilicon/histb-png.c
+
+HISILICON HISTB TRANSPORT STREAM DEMULTIPLEXER DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/hisilicon,hi3798cv200-demux.yaml
+F:	drivers/media/platform/hisilicon/histb-dmx.c
+
+HISILICON HISTB VIDEO DECODER DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/ABI/testing/sysfs-driver-histb-vdec
+F:	Documentation/devicetree/bindings/media/hisilicon,hi3798cv200-vdec.yaml
+F:	drivers/media/platform/hisilicon/histb-vdec*
+
+HISILICON HISTB VIDEO ENCODER DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/ABI/testing/sysfs-driver-histb-venc
+F:	Documentation/devicetree/bindings/media/hisilicon,hi3798cv200-venc.yaml
+F:	drivers/media/platform/hisilicon/histb-venc-*.[ch]
+
+HISILICON HISTB VIDEO POST-PROCESSING DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/hisilicon,hi3798cv200-vpss.yaml
+F:	drivers/media/platform/hisilicon/histb-vpss.[ch]
+F:	include/uapi/linux/histb-vpss.h
 
 HISILICON HNS3 PMU DRIVER
 M:	Jijie Shao <shaojijie@huawei.com>
@@ -12010,6 +12122,12 @@ F:	arch/powerpc/crypto/vmx.c
 IBM ServeRAID RAID DRIVER
 S:	Orphan
 F:	drivers/scsi/ips.*
+
+ICAST DVB-C/DTMB USB RECEIVER DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	drivers/media/usb/dvb-usb-v2/icast.c
 
 ICH LPC AND GPIO DRIVER
 M:	Peter Tyser <ptyser@xes-inc.com>
@@ -14522,6 +14640,12 @@ F:	Documentation/hwmon/lm90.rst
 F:	drivers/hwmon/lm90.c
 F:	include/dt-bindings/thermal/lm90.h
 
+LME2510 DTMB MEDIA DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	drivers/media/usb/dvb-usb-v2/lme2510-dtmb.c
+
 LME2510 MEDIA DRIVER
 M:	Malcolm Priestley <tvboxspy@gmail.com>
 L:	linux-media@vger.kernel.org
@@ -15430,6 +15554,21 @@ L:	netdev@vger.kernel.org
 S:	Supported
 F:	drivers/net/phy/mxl-86110.c
 F:	drivers/net/phy/mxl-gpy.c
+
+MAXLINEAR MXL214 DVB FRONTEND DRIVER
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/maxlinear,mxl214.yaml
+F:	drivers/media/dvb-frontends/mxl2x4/
+F:	include/media/mxl214.h
+
+MAXLINEAR MXL603 TUNER DRIVER
+M:	Xiaodong Ni <nxiaodong520@gmail.com>
+M:	hiper25 <whydonit@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	drivers/media/tuners/mxl603.[ch]
 
 MCAN MMIO DEVICE DRIVER
 M:	Chandrasekar Ramakrishnan <rcsekar@samsung.com>
