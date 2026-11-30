@@ -195,4 +195,13 @@ config DVB_USB_HD2312
 	  HDIC HD2312 demodulator. This includes known Letv, Aiwa and CVB
 	  firmware variants with USB ID 04b4:1004.
 
+config DVB_USB_ICAST
+	tristate "SMIT iCast DVB-C/DTMB USB2.0 support"
+	depends on DVB_USB_V2
+	help
+	  Say Y here to support SMIT iCast receivers with USB ID 29df:0001.
+	  The receiver's GDHW capability reply selects DVB-C Annex A only
+	  (DTMB:N) or DVB-C Annex A and DTMB (DTMB:Y). Unknown or malformed
+	  capability replies are rejected.
+
 endif
