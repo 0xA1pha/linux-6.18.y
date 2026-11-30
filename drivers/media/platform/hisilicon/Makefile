@@ -12,3 +12,4 @@ obj-$(CONFIG_VIDEO_HISTB_VENC) += histb-venc.o
 histb-venc-y := histb-venc-core.o histb-venc-rc.o histb-venc-v500.o \
 		histb-venc-v500-syntax.o
 obj-$(CONFIG_VIDEO_HISTB_JPGD) += histb-jpgd.o
+obj-$(CONFIG_VIDEO_HISTB_JPGE) += histb-jpge.o
