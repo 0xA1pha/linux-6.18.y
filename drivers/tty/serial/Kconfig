@@ -681,6 +681,17 @@ config SERIAL_RSCI
 	help
 	  Support for the RZ/T2H SCI variant with fifo.
 	  Say Y if you want to be able to use the RZ/T2H SCI serial port.
+config SERIAL_HI3798CV200_SCI
+	tristate "HiSilicon Hi3798CV200 smart card interface"
+	depends on ARCH_HIX5HD2 || ARCH_HISI || COMPILE_TEST
+	select SERIAL_CORE
+	help
+	  This driver supports the ISO/IEC 7816 smart card interface found in
+	  the HiSilicon Hi3798CV200. The controller is exposed as ttySCI and
+	  uses the serial core TIOCSISO7816 and TIOCGISO7816 interfaces.
+
+	  To compile this driver as a module, choose M here. The module is
+	  called hi3798cv200-sci.
 
 config SERIAL_HS_LPC32XX
 	tristate "LPC32XX high speed serial port support"
