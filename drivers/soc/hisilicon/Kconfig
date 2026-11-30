@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 menu "Hisilicon SoC drivers"
-	depends on ARCH_HISI || COMPILE_TEST
+	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
 
 config KUNPENG_HCCS
 	tristate "HCCS driver on Kunpeng SoC"
@@ -91,5 +91,15 @@ config HISTB_RTL8211F_LED
 
 	  The fixup is registered before MDIO probing and reapplied by PHY
 	  hardware initialization. PHY nodes without this property are ignored.
+
+config HISTB_SOCINFO
+	bool "HiSilicon HiSTB and Goke GK6323 SoC info driver"
+	depends on (ARCH_HISI || ARCH_GOKE) && OF
+	default y
+	select SOC_BUS
+	help
+	  Expose standardized SoC family, soc_id, and machine model attributes
+	  under /sys/devices/soc0 for Hi3798CV200, Hi3798MV310, and
+	  GK6323V100C boards.
 
 endmenu
