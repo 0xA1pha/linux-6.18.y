@@ -996,12 +996,18 @@ static int rtl8211e_led_hw_control_set(struct phy_device *phydev, u8 index,
 
 static int rtl8211e_config_init(struct phy_device *phydev)
 {
+	u16 delay_mask = RTL8211E_DELAY_MASK;
 	u16 val;
 
-	/* enable TX/RX delay for rgmii-* modes, and disable them for rgmii. */
+	/* Explicit delay modes override straps; plain RGMII can retain them. */
 	switch (phydev->interface) {
 	case PHY_INTERFACE_MODE_RGMII:
-		val = RTL8211E_CTRL_DELAY | 0;
+		val = RTL8211E_CTRL_DELAY;
+		if (of_property_read_bool(phydev->mdio.dev.of_node,
+					  "realtek,rgmii-use-strap-delays")) {
+			delay_mask = RTL8211E_CTRL_DELAY;
+			val = 0;
+		}
 		break;
 	case PHY_INTERFACE_MODE_RGMII_ID:
 		val = RTL8211E_CTRL_DELAY | RTL8211E_TX_DELAY | RTL8211E_RX_DELAY;
@@ -1027,7 +1033,7 @@ static int rtl8211e_config_init(struct phy_device *phydev)
 	 */
 	return rtl821x_modify_ext_page(phydev, RTL8211E_RGMII_EXT_PAGE,
 				       RTL8211E_RGMII_DELAY,
-				       RTL8211E_DELAY_MASK, val);
+				       delay_mask, val);
 }
 
 static int rtl8211b_suspend(struct phy_device *phydev)
