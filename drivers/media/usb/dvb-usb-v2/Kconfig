@@ -175,4 +175,16 @@ config DVB_USB_ZD1301
 	help
 	  Say Y here to support the ZyDAS ZD1301 DVB USB receiver.
 
+config DVB_USB_AVL6381
+	tristate "Availink AVL6381 DTMB (IT9303 bridge)"
+	depends on DVB_USB_V2
+	depends on DVB_USB_AF9035 = n
+	select DVB_AVL6381 if MEDIA_SUBDRV_AUTOSELECT
+	select MEDIA_TUNER_MXL603 if MEDIA_SUBDRV_AUTOSELECT
+	help
+	  Say Y here to support the runqida AVL6381 DTMB stick built on
+	  the IT9303 USB bridge (04b4:9306 / 048d:9306). This is mutually
+	  exclusive with DVB_USB_AF9035, whose generic IT9303 binding claims
+	  USB ID 048d:9306.
+
 endif
