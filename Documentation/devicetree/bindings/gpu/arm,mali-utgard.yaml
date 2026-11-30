@@ -44,7 +44,9 @@ properties:
               - amlogic,meson8b-mali
               - amlogic,meson-gxbb-mali
               - amlogic,meson-gxl-mali
+              - goke,gk6323v100c-mali
               - hisilicon,hi6220-mali
+              - hisilicon,hi3798mv310-mali
               - mediatek,mt7623-mali
               - rockchip,rk3328-mali
               - rockchip,rk3528-mali
