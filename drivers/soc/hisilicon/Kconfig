@@ -69,4 +69,15 @@ config HI3798CV200_POWERKEY
 	  hooks; select userspace ownership when those integrations are required.
 	  Disabling this option retains the independent CVPM standby/sys-off ABI.
 
+config HI3798MV310_IRQ_PROBE
+	bool "Hi3798MV310 CPU0 timer IRQ bring-up probe"
+	depends on ARCH_HISI_HISTB && ARM64 && OF && PROC_FS && DEBUG_KERNEL
+	help
+	  Build a RAM bring-up diagnostic for the BSP's hisilicon,hisp804
+	  CPU0 timer. Requires a single online CPU. Root can arm one 100ms
+	  hardware event or software-pend only the IRQ owned by this driver
+	  through /proc/hi3798mv310_irq_probe. Does not replace clockevents or
+	  the clocksource. Leave disabled for normal kernels.
+
+
 endmenu
