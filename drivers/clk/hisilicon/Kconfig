@@ -37,13 +37,27 @@ config COMMON_CLK_HI3670
 	help
 	  Build the clock driver for hi3670.
 
+config COMMON_CLK_HISTB_CPU
+	tristate
+
 config COMMON_CLK_HI3798CV200
 	tristate "Hi3798CV200 Clock Driver"
 	depends on ARCH_HISI || COMPILE_TEST
 	select RESET_HISI
+	select COMMON_CLK_HISTB_CPU
 	default ARCH_HISI
 	help
 	  Build the clock driver for hi3798cv200.
+
+config COMMON_CLK_HI3798MV310
+	tristate "Hi3798MV310 and GK6323V100C Clock Driver"
+	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
+	select RESET_HISI
+	select COMMON_CLK_HISTB_CPU
+	default ARCH_HISI
+	help
+	  Build the peripheral clock and reset driver for hi3798mv310.
+	  On GK6323V100C, expose the eMMC source configured by firmware.
 
 config COMMON_CLK_HI6220
 	bool "Hi6220 Clock Driver"
@@ -54,7 +68,7 @@ config COMMON_CLK_HI6220
 
 config RESET_HISI
 	bool "HiSilicon Reset Controller Driver"
-	depends on ARCH_HISI || COMPILE_TEST
+	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
 	select RESET_CONTROLLER
 	help
 	  Build reset controller driver for HiSilicon device chipsets.
