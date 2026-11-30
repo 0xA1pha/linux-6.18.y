@@ -14,3 +14,4 @@ histb-venc-y := histb-venc-core.o histb-venc-rc.o histb-venc-v500.o \
 obj-$(CONFIG_VIDEO_HISTB_JPGD) += histb-jpgd.o
 obj-$(CONFIG_VIDEO_HISTB_JPGE) += histb-jpge.o
 obj-$(CONFIG_VIDEO_HISTB_PNG) += histb-png.o
+obj-$(CONFIG_DVB_HISTB_DMX) += histb-dmx.o
