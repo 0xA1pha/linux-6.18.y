@@ -204,4 +204,14 @@ config DVB_USB_ICAST
 	  (DTMB:N) or DVB-C Annex A and DTMB (DTMB:Y). Unknown or malformed
 	  capability replies are rejected.
 
+config DVB_USB_EM28XX_DTMB
+	tristate "eMPIA EM28xx DTMB USB2.0 support (Aigo DT5236)"
+	depends on DVB_USB_V2
+	depends on VIDEO_EM28XX = n
+	help
+	  Say Y here to support the Aigo DT5236 DTMB receiver using an
+	  eMPIA EM2884 USB bridge, LGS8GL5 demodulator and XC5000 tuner.
+	  This is mutually exclusive with VIDEO_EM28XX: both bindings claim
+	  USB ID eb1a:2885, but use different board profiles and protocols.
+
 endif
