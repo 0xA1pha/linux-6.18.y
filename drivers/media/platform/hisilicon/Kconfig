@@ -26,3 +26,36 @@ config VIDEO_HISTB_VPSS
 
 	  To compile this driver as a module, choose M here. The module will be
 	  called histb-vpss.
+
+config VIDEO_HISTB_VDEC
+	tristate "HiSilicon HiSTB video decoders"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on ARCH_HISI || COMPILE_TEST
+	depends on HAS_DMA && OF && OF_RESERVED_MEM && CMA
+	select V4L2_MEM2MEM_DEV
+	select V4L2_VP9
+	select VIDEOBUF2_DMA_CONTIG
+	select VIDEO_HISTB_MEDIA_SMMU
+	select VIDEOBUF2_VMALLOC
+	select VIDEO_HISTB_VPSS
+	help
+	  Support the CV200 V4R3 and MV310 V5R6 VDH video decoders through
+	  stateless V4L2 requests for H.264, HEVC, MPEG-2 and AVS/AVS+, plus
+	  stateful MPEG-4 Part 2 and VC-1. CV200 also supports VP8 and VP9,
+	  and stateful progressive VP6 and VP6 Flash decode to linear NV21.
+	  Both backends accept progressive two-view MVC through H264_SLICE
+	  requests. CV200 accepts stateful MPEG-1 I/P/B with half-pel vectors.
+	  MV310 adds stateful AVS2 and MPEG-1; its MPEG-1 full-pel path has
+	  known chroma reconstruction errors.
+	  Capture output is normally linear; CV200 HEVC Main 10 can also
+	  export native tiled frames. Profiles and coding tools remain
+	  limited by the implemented controls and bitstream validation.
+	  CV200 also accepts stateful RealVideo 8 (HR30) and
+	  RealVideo 9/10 (RV40). Each OUTPUT buffer carries one picture in
+	  decode order, with a byte slice-count-minus-one and LE32 marker/offset
+	  pairs. HR30 adds a 65-byte size-table prefix documented in videodev2.h.
+	  A geometry change requires a fresh intra picture; predictive reference
+	  resampling across sizes is not supported.
+
+	  To compile this driver as a module, choose M here. The module will be
+	  called histb-vdec.
