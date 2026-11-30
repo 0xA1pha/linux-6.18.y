@@ -1,0 +1,273 @@
+What:		/sys/bus/platform/devices/standby-controller/wakeup_config
+Date:		November 2026
+Contact:	linux-arm-kernel@lists.infradead.org
+Description:
+		Hi3798CV200 CVPM ABI 2 wake policy, root read/write only.
+		Four base-0 unsigned 32-bit numbers: enabled_mask timeout_seconds
+		raw_ir_low raw_ir_high. Bit 0 enables IR; bit 1 enables the C51
+		relative timer. Initial policy is "0x2 30 0x00000000 0x00000000"
+		unless overridden in DT. Enabled timer requires 1..4294967294
+		seconds. Clearing the timer policy bit requires timeout_seconds=0;
+		at least one supported wake source is mandatory. For suspend this
+		policy passes 0xffffffff to firmware, which the BSP implements as a
+		long countdown (about 136 years), not a stopped hardware timer.
+		IR words are the selected C51
+		raw parser's values, not Linux rc-core scancodes. Configuration is
+		frozen throughout suspend, after a failed firmware disarm, and from
+		power-off preparation onward. Conflicting writes return -EBUSY.
+		This is not a generic register-write, OTP, or security control.
+		Shutdown requires bit 0 and reuses these exact raw IR words; no
+		key is synthesized. A timer-only policy remains valid for timed
+		suspend but power-off preparation fails with -ENOKEY. Power-off
+		requests IR-only wake with timeout=0xffffffff, including when both
+		wake bits are set; it never inherits the configured suspend timeout.
+		The configured suspend timeout and suspend behavior are unchanged.
+		A DT IR key or a successful explicit sysfs IR policy supplies the
+		key. Physical encoding and board routing must be verified separately.
+		The common CV200 DVB-IP device tree supplies the RC6-6A-32 power
+		key as raw low/high words 0x8010260c/0x0000001c and sets the relative
+		timeout to zero. Its initial policy is therefore
+		"0x1 0 0x8010260c 0x0000001c": wait for IR rather than a short timer.
+
+		A board with hisilicon,suspend-disabled retains the sys-off
+		handlers and this wake-key configuration, but does not register
+		CVPM platform suspend. A PM notifier rejects system suspend with
+		-EOPNOTSUPP before task freezing or device suspension, including
+		suspend-to-idle fallback. Generic freeze/mem names may still be
+		listed in /sys/power/state; they do not bypass this rejection.
+		CPU idle, CPU hotplug and the normal IR input path are unchanged.
+		The DVB-IP 1004 Hi3130/R858 DTB sets this property; the MxL214
+		1004 DTB and the 1001/1002/1006 DTBs do not.
+
+		With CONFIG_HI3798CV200_POWERKEY, power_key_policy selects the
+		owner of the running system's IR power button independently of
+		this firmware wake key. The kernel default handles short-release
+		suspend and a five-second orderly power-off request; boards with
+		hisilicon,suspend-disabled ignore the short press instead.
+		The input filter consumes only KEY_POWER while the kernel owns
+		it, so logind cannot also apply its default poweroff action.
+		Other remote buttons remain standard input events.
+
+		To delegate the power key to logind or another input consumer,
+		write "userspace suspend poweroff 5000" to power_key_policy.
+		The kernel then forwards normal press, repeat and release events
+		without performing a power action. For systemd-logind versions
+		supporting long-press actions, userspace may configure
+		/etc/systemd/logind.conf.d/60-hi3798cv200-power-key.conf with:
+
+		[Login]
+		HandlePowerKey=suspend
+		HandlePowerKeyLongPress=poweroff
+
+		logind performs the short action on release when the long-press
+		action differs. Its five-second long-press threshold is independent
+		of the C51 wake timer. The input device must carry the power-switch
+		udev tag and report a continuous hold. Applications claiming the
+		power-key inhibitor may supply their own policy instead.
+		On systemd versions supporting MemorySleepMode (256 and later),
+		/etc/systemd/sleep.conf.d/60-hi3798cv200-deep.conf can select the
+		platform suspend path explicitly:
+
+		[Sleep]
+		SuspendState=mem
+		MemorySleepMode=deep
+
+		These are userspace configuration files, not kernel-installed
+		policy. Deep suspend restores the existing kernel and processes;
+		soft-off restarts through boot firmware after the next IR wake.
+		On suspend-disabled boards, use HandlePowerKey=ignore while
+		keeping HandlePowerKeyLongPress=poweroff. Set AllowSuspend=no,
+		AllowHybridSleep=no and AllowSuspendThenHibernate=no in a sleep
+		drop-in. Shared userspace must select these overrides from the
+		booted DT property, not the common 1004 model or storage capacity.
+		Do not disable the whole standby controller: that also removes
+		the existing IR-only sys-off preparation and final handler.
+
+What:		/sys/bus/platform/devices/standby-controller/firmware
+Date:		November 2026
+Contact:	linux-arm-kernel@lists.infradead.org
+Description:
+		Root-readable CVPM ABI version and advertised capabilities:
+		"abi=2 capabilities=0x7". Bits 0 and 1 indicate IR and timer wake;
+		bit 2 indicates SYSTEM_OFF support, not another wake source.
+		QUERY must return magic 0x4356504d, ABI 2, capabilities 0x7 and zero
+		reserved a3/a4. Incompatible monitors acquire neither suspend nor
+		sys-off ownership. Discovery does not load/start C51 or prove that
+		a fuse/OEM policy permits takeover or a hardware transition works.
+		CONFIG, CONFIG_POWEROFF, LAST_WAKE and CANCEL are serialized global
+		operations and may be called on any CPU. Linux prepares before
+		offlining/stopping secondary CPUs. Suspend unwinds after re-enabling
+		them. Only suspend ENTER requires CPU0 and secondary CPUs offline.
+		CVPM SiP FID 0xc2003798 retains operations 0..4. New operation 5,
+		CONFIG_POWEROFF, takes raw IR low/high in x2/x3, 0xffffffff in x4
+		(protocol timer-disable value) and 1 in x5 (IR-only request). It
+		loads/verifies C51 and arms a separate power-off state, clearing
+		suspend arming. CONFIG and CANCEL clear power-off arming. No CONFIG
+		is issued at probe. The BSP C51 timer decrements 0xffffffff once
+		per second with no sentinel branch: this is a roughly 136-year
+		countdown, not hardware timer shutdown or infinite suppression.
+		Power-off does not inherit the default 30-second suspend timeout
+		or any user-configured suspend timeout.
+		The POWER_OFF_PREPARE sys-off callback freezes policy and prepares
+		operation 5; the final POWER_OFF callback invokes standard PSCI
+		SYSTEM_OFF (0x84000008). Both use SYS_OFF_PRIO_FIRMWARE, ahead of
+		the default-priority legacy PSCI pm_power_off hook. Soft-off does
+		not retain DDR or pass cpu_resume: IR wake resets into a cold boot.
+		Preparation failure or any SYSTEM_OFF return records an error and
+		ends in an IRQ-disabled terminal halt, never returning to normal
+		Linux execution or falling through to another power-off handler.
+		Final failure is printed at emergency level using normal kernel
+		console logging, with interrupts still disabled. Preparation errors
+		are also logged before the final stage. A halted CPU is not proof
+		of power removal.
+		Power removal and wake routing depend on the platform. The standby
+		controller and IR receiver must remain powered to detect a wake
+		event. No board power GPIO is assumed.
+		Deep resume also requires controller context restoration, not just
+		a successful firmware return. CV200 pinconf saves/restores its pad
+		registers in noirq PM; DW-MMC restores controller interrupts and
+		IDMAC before the card can runtime-resume; the monitor preserves
+		SC_GEN17's boot-selected GPU SVB corner for the existing OPP policy.
+		BootROM also resets the shared peripheral access attributes. The
+		monitor restores the complete pre-sleep SEC_ATTR_CTRL_0 value before
+		returning to non-secure drivers, rather than saving only selected
+		IR bits or installing a fixed permissive policy. IR configuration
+		writes are checked against their stable configuration-register
+		readback; successful clock APIs alone do not prove MMIO access.
+		With no_console_suspend, PL011 must retain/restore its live console
+		control register and interrupt mask: TX polling can still print
+		with UARTEN lost while interactive RX no longer works.
+		UART0's CV200 SYS48 gate is bit 12, not reserved bit 10. Syscore
+		resume also restores its saved reset bit 13 and clock-source bit 29;
+		the latter selects 3 MHz or 75 MHz and must match the UART divisors.
+		Clock API success alone does not prove that an early resume marker
+		had an enabled clock or the intended source frequency.
+		ENTER additionally requires a settled core-bus clock selector and
+		empty Secure/Non-secure GIC active-priority registers. A late pending
+		interrupt rejects entry with -EBUSY; the monitor does not acknowledge
+		or discard it. This restricted contract is not a full interrupt-stack
+		or secure-payload context switch. Resume verifies the core-bus mux
+		acknowledgement and clears the CV200 GEN0 retention marker.
+		CV200 USB2 host nodes must use their matching compatible, six CCF
+		clocks and four shared reset lines. Their INNO PHY init references
+		remain owned across system sleep, with power references still balanced.
+		The provider restores MODE and analog state in resume_early, before
+		normal host resume accesses controller MMIO. A failed provider restore
+		is propagated rather than bypassed. This does not add USB wake support.
+
+What:		/sys/bus/platform/devices/standby-controller/last_wake
+Date:		November 2026
+Contact:	linux-arm-kernel@lists.infradead.org
+Description:
+		Root-readable snapshot captured once after a real firmware resume,
+		before stopping/cancelling the MCU. Reports source, MCU elapsed
+		whole seconds and raw IR words. Before a valid wake, or on an
+		invalid/stale firmware record, prints "unavailable error=<errno>".
+		A timeout is source 2. Snapshot reads do not consume the cached
+		kernel result. No absent cause is converted into a fabricated IR
+		or timer wake.
+		This is a suspend/resume snapshot, not a soft-off wake record:
+		reset-on-wake starts a fresh kernel and does not return here.
+
+What:		/sys/bus/platform/devices/standby-controller/stats
+Date:		November 2026
+Contact:	linux-arm-kernel@lists.infradead.org
+Description:
+		Root-readable attempts, actual firmware resumes, aborted
+		transitions, active/armed flags, first transition error, cancellation
+		error, wake-record error and sleep-time-injection state. A resume
+		count means cpu_resume returned; it does not certify every device,
+		DDR byte, clock, audio sample or retained application transaction.
+		PM debug tests that return before ENTER increment attempts and
+		aborted, not resumes. A successful test must leave active/armed
+		clear and last_error/cancel_error zero; it is not a deep-wake pass.
+		Additional poweroff/off_prepared flags and off_error describe the
+		separate shutdown transition. poweroff freezes wake configuration;
+		off_prepared means CONFIG_POWEROFF succeeded, not that power was
+		removed. off_error starts at -ENODATA, is -EINPROGRESS during
+		preparation, and then stores its result. Any final SYSTEM_OFF return
+		is an error (zero becomes -EPROTO). These values are held in RAM;
+		a terminal halt or reset does not promise later sysfs access.
+
+What:		/sys/bus/platform/devices/standby-controller/power_key_policy
+Date:		November 2026
+Contact:	linux-arm-kernel@lists.infradead.org
+Description:
+		Root read/write policy, present with CONFIG_HI3798CV200_POWERKEY.
+		Four whitespace-separated fields: owner short_action long_action
+		hold_ms. Owner is "kernel" or "userspace". Actions are "ignore",
+		"suspend" or "poweroff". The hold threshold is 500..60000 ms.
+		The initial policy is "kernel suspend poweroff 5000", or
+		"kernel ignore poweroff 5000" on a suspend-disabled board.
+
+		A short action is dispatched only on release before the long
+		threshold. A continuous hold dispatches the long action once;
+		repeats and the subsequent release do not request another action.
+		These timings concern Linux input events, not the C51 wake timer.
+		The handler matches the CV200 IR device ancestry, not arbitrary
+		USB keyboards or another device with the same display name.
+
+		Kernel-owned actions run in process context. Suspend requests
+		PM_SUSPEND_MEM directly through the PM core: it does not execute
+		systemd sleep hooks or consult logind inhibitors. Poweroff requests
+		orderly_poweroff(false), allowing the system's normal /sbin/poweroff
+		path to stop services and filesystems; it does not force an
+		emergency kernel poweroff if the command cannot be started.
+		Dispatching that asynchronous request is not proof of shutdown.
+
+		Userspace ownership forwards KEY_POWER without kernel actions.
+		A policy change does not configure logind automatically; its
+		native configuration and inhibitors apply only after handoff.
+		Writes are atomic and reject a held key or pending/executing
+		transition rather than splitting a press between owners. Policy
+		cannot enable a kernel suspend action on a suspend-disabled board.
+		An already-dispatched power action cannot be recalled by a write.
+
+		The policy lives in RAM. An administrator may persist an override
+		through their normal boot configuration; kernel updates do not
+		install or replace that configuration. The compiled defaults work
+		without installing logind drop-ins. IR wake while the CPU sleeps
+		still belongs to the separately configured CVPM/C51 wake path.
+		Invalid fields return -EINVAL, thresholds outside the range return
+		-ERANGE, and either suspend action on a suspend-disabled board
+		returns -EOPNOTSUPP, including stored userspace policies. Use
+		"userspace ignore poweroff 5000" to hand off on that board.
+		The hold value is decimal milliseconds; embedded NULs and extra
+		fields are rejected. Busy transitions and held keys return -EBUSY.
+
+		EVIOCGRAB bypasses input filters. A grab, inhibited input device,
+		disconnect, or external PM notification cancels actions that have
+		not been committed. Releasing a grab invalidates the missed key
+		sequence. Other remote events remain available to their normal
+		consumers. A late filter attachment failure is logged and exposed
+		in power_key_stats; it cannot prevent input-core delivery through
+		other handlers, and must not be mistaken for active kernel policy.
+
+What:		/sys/bus/platform/devices/standby-controller/power_key_stats
+Date:		November 2026
+Contact:	linux-arm-kernel@lists.infradead.org
+Description:
+		Root-readable state for CONFIG_HI3798CV200_POWERKEY. Fields:
+		ready, connected, available, blocked, pending, executing, short,
+		long, suspend_requests, poweroff_requests, last_suspend_error,
+		attach_errors and last_attach_error.
+
+		ready means CVPM ownership and the policy handler are initialized.
+		connected counts successfully attached input devices; available
+		means ready with at least one connection, not physical IR reception
+		or successful power transition. A device grab/inhibition can still
+		prevent handling. blocked records PM notification or reboot state;
+		pending and executing distinguish queued from committed actions.
+		The existing CVPM stats attribute separately reports firmware state.
+
+		short and long count classified kernel-owned presses, including
+		ignored actions. Request counters increase at commitment, not at
+		physical suspend or shutdown completion. last_suspend_error is the
+		last pm_suspend() return (initially zero). poweroff_requests counts
+		asynchronous orderly_poweroff(false) requests only.
+
+		Initial attachment failure aborts probe and unwinds ownership.
+		Input core cannot make a later connect failure block other handlers;
+		such failures increment attach_errors, preserve last_attach_error,
+		and emit an error. These historical errors remain after a later
+		successful attachment; inspect connected/available as well.

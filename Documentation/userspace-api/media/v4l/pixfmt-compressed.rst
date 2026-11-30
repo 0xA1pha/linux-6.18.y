@@ -148,6 +148,25 @@ Compressed Formats
       - ``V4L2_PIX_FMT_VC1_ANNEX_L``
       - 'VC1L'
       - VC1, SMPTE 421M Annex L compliant stream.
+    * .. _V4L2-PIX-FMT-VP6:
+
+      - ``V4L2_PIX_FMT_VP6``
+      - 'VP60'
+      - Stateful VP6 decode, one elementary coded picture per ``OUTPUT``
+	buffer. CV200 supports progressive arithmetic coding and Huffman
+	coding with a separate coefficient partition. ``CAPTURE`` stores the
+	coded rectangle as linear NV21 in native row order. Userspace must
+	invert plain VP6 for presentation, not invert or duplicate the decoder's
+	references.
+    * .. _V4L2-PIX-FMT-VP6F:
+
+      - ``V4L2_PIX_FMT_VP6F``
+      - 'VP6F'
+      - VP6 Flash with the same elementary picture, entropy and field
+	restrictions as ``V4L2_PIX_FMT_VP6``. Strip the FLV wrapper and adjustment
+	byte before queueing; apply any container crop in userspace. Native
+	row order is already top-down for VP6F. Neither format carries VP6A
+	alpha or interlaced pictures.
     * .. _V4L2-PIX-FMT-VP8:
 
       - ``V4L2_PIX_FMT_VP8``
@@ -220,6 +239,34 @@ Compressed Formats
 	See the :ref:`associated Codec Control IDs <v4l2-codec-stateless-hevc>`.
 	Buffers associated with this pixel format must contain the appropriate
 	number of macroblocks to decode a full corresponding frame.
+    * .. _V4L2-PIX-FMT-AVS-SLICE:
+
+      - ``V4L2_PIX_FMT_AVS_SLICE``
+      - 'SAVS'
+      - AVS/AVS+ parsed slice data, as extracted from an AVS elementary
+	stream. This format is intended for stateless video decoders using the
+	:ref:`media-request-api`. Exactly one output and one capture buffer must
+	be provided for each decoded picture. Sequence, picture, slice and
+	reference metadata are supplied through
+	``V4L2_CID_STATELESS_AVS_SEQUENCE``,
+	``V4L2_CID_STATELESS_AVS_PICTURE``,
+	``V4L2_CID_STATELESS_AVS_SLICE_PARAMS`` and
+	``V4L2_CID_STATELESS_AVS_DECODE_PARAMS``. Applications must also set
+	``V4L2_CID_STATELESS_AVS_DECODE_MODE`` and
+	``V4L2_CID_STATELESS_AVS_START_CODE`` before decoding. See the
+	:ref:`associated Codec Control IDs <v4l2-codec-stateless-avs>`.
+    * .. _V4L2-PIX-FMT-AVS2:
+
+      - ``V4L2_PIX_FMT_AVS2``
+      - 'AVS2'
+      - AVS2 Annex-B access units. The HiSilicon MV310 stateful decoder
+	expects one complete access unit per output buffer, beginning with a
+	three-byte start code; access units cannot be split across buffers.
+	A picture access unit contains at most one picture header and must
+	contain at least one slice. Sequence headers and supported auxiliary
+	units may precede the picture. A zero-payload output buffer signals
+	end of stream and drains pending pictures. This is a stateful stream
+	format, distinct from the parsed-slice ``V4L2_PIX_FMT_AVS_SLICE``.
     * .. _V4L2-PIX-FMT-FWHT:
 
       - ``V4L2_PIX_FMT_FWHT``
@@ -257,6 +304,22 @@ Compressed Formats
         for the RV9 format that is fully backwards compatible with
         RV9 players - the format and decoder did not change, only
         the encoder did. As a result, it uses the same FourCC.
+
+    * .. _V4L2-PIX-FMT-HISTB-RV30:
+
+      - ``V4L2_PIX_FMT_HISTB_RV30``
+      - 'HR30'
+      - Stateful CV200 RealVideo 8. Each ``OUTPUT`` buffer has one
+        picture in decode order. A 65-byte prefix contains the number
+        of size pairs (1–8), then eight little-endian 32-bit width and
+        height pairs. Pair zero is nominal; unused pairs contain zero.
+        The payload starts with a byte containing slice count minus one
+        and one little-endian marker (1) and offset pair per slice.
+        Offsets are relative to the byte after the slice table. The
+        CV200 ``RV40`` format uses the same slice table without the
+        65-byte prefix. Both output linear NV12 in display order; a
+        change of geometry requires intra refresh rather than resampling
+        references from the old size.
 
     * .. _V4L2-PIX-FMT-AV1-FRAME:
 
