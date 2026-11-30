@@ -1819,4 +1819,15 @@ config REGULATOR_QCOM_LABIBB
 	  boost regulator and IBB can be used as a negative boost regulator
 	  for LCD display panel.
 
+config REGULATOR_HI3798CV200_PWM
+	tristate "HiSilicon Hi3798CV200 CPU/GPU regulators"
+	depends on SOC_HI3798CV200 || COMPILE_TEST
+	depends on OF
+	help
+	  Enable the voltage regulator driven by the dedicated PWM register
+	  found on HiSilicon Hi3798CV200 set-top-box SoCs. These supplies power
+	  the Cortex-A53 CPU cluster and integrated Mali-T720 GPU. The driver
+	  exposes them through the regulator framework so generic OPP, CPUFreq,
+	  and Panfrost drivers can coordinate voltage changes.
+
 endif
