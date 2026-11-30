@@ -691,6 +691,18 @@ struct v4l2_pix_format {
 #define V4L2_PIX_FMT_P010_4L4 v4l2_fourcc('T', '0', '1', '0') /* 12  Y/CbCr 4:2:0 10-bit 4x4 macroblocks */
 #define V4L2_PIX_FMT_NV12_8L128       v4l2_fourcc('A', 'T', '1', '2') /* Y/CbCr 4:2:0 8x128 tiles */
 #define V4L2_PIX_FMT_NV12_10BE_8L128  v4l2_fourcc_be('A', 'X', '1', '2') /* Y/CbCr 4:2:0 10-bit 8x128 tiles */
+/*
+ * Project-private CV200 VDH HEVC Main10 reconstruction, not linear YUV.
+ * One contiguous memory plane; width/height are full coded dimensions.
+ * Width is a multiple of four, height is even; progressive 4:2:0 only.
+ * S = ALIGN(width, 256), H = ALIGN(height, 64), bytesperline = S.
+ * High-eight Y starts at 0, interleaved Cr,Cb at S * H; packed low-two Y
+ * starts at S * H * 3 / 2, low-two Cr,Cb at S * H * 3 / 2 + S / 4 * H.
+ * The four tiled regions occupy S * H * 15 / 8 bytes; sizeimage may also
+ * include a backend tail guard. Cropping never changes their offsets.
+ * The matching private DRM modifier is defined by drm/histb_drm.h.
+ */
+#define V4L2_PIX_FMT_HISTB_TILED_10 v4l2_fourcc('H', 'T', '1', '0')
 
 /* Tiled YUV formats, non contiguous planes */
 #define V4L2_PIX_FMT_NV12MT  v4l2_fourcc('T', 'M', '1', '2') /* 12  Y/CbCr 4:2:0 64x32 tiles */
@@ -765,6 +777,8 @@ struct v4l2_pix_format {
 #define V4L2_PIX_FMT_XVID     v4l2_fourcc('X', 'V', 'I', 'D') /* Xvid           */
 #define V4L2_PIX_FMT_VC1_ANNEX_G v4l2_fourcc('V', 'C', '1', 'G') /* SMPTE 421M Annex G compliant stream */
 #define V4L2_PIX_FMT_VC1_ANNEX_L v4l2_fourcc('V', 'C', '1', 'L') /* SMPTE 421M Annex L compliant stream */
+#define V4L2_PIX_FMT_VP6      v4l2_fourcc('V', 'P', '6', '0') /* VP6 elementary picture */
+#define V4L2_PIX_FMT_VP6F     v4l2_fourcc('V', 'P', '6', 'F') /* VP6 Flash elementary picture */
 #define V4L2_PIX_FMT_VP8      v4l2_fourcc('V', 'P', '8', '0') /* VP8 */
 #define V4L2_PIX_FMT_VP8_FRAME v4l2_fourcc('V', 'P', '8', 'F') /* VP8 parsed frame */
 #define V4L2_PIX_FMT_VP9      v4l2_fourcc('V', 'P', '9', '0') /* VP9 */
@@ -774,12 +788,23 @@ struct v4l2_pix_format {
 #define V4L2_PIX_FMT_FWHT_STATELESS     v4l2_fourcc('S', 'F', 'W', 'H') /* Stateless FWHT (vicodec) */
 #define V4L2_PIX_FMT_H264_SLICE v4l2_fourcc('S', '2', '6', '4') /* H264 parsed slices */
 #define V4L2_PIX_FMT_HEVC_SLICE v4l2_fourcc('S', '2', '6', '5') /* HEVC parsed slices */
+#define V4L2_PIX_FMT_AVS_SLICE  v4l2_fourcc('S', 'A', 'V', 'S') /* AVS parsed slices */
+#define V4L2_PIX_FMT_AVS2       v4l2_fourcc('A', 'V', 'S', '2') /* AVS2 Annex-B access units */
 #define V4L2_PIX_FMT_AV1_FRAME v4l2_fourcc('A', 'V', '1', 'F') /* AV1 parsed frame */
 #define V4L2_PIX_FMT_SPK      v4l2_fourcc('S', 'P', 'K', '0') /* Sorenson Spark */
 #define V4L2_PIX_FMT_RV30     v4l2_fourcc('R', 'V', '3', '0') /* RealVideo 8 */
 #define V4L2_PIX_FMT_RV40     v4l2_fourcc('R', 'V', '4', '0') /* RealVideo 9 & 10 */
 
 /*  Vendor-specific formats   */
+/*
+ * HiSilicon CV200 RealVideo 8, one picture per OUTPUT buffer, in decode order:
+ * u8 size count (1..8), eight (LE32 width, LE32 height) pairs, then the picture.
+ * Pair 0 is nominal, the remaining active pairs are RPR sizes, unused pairs
+ * must be zero. The picture (also the CV200 RV40 payload, without the prefix)
+ * is u8 slice-count-minus-one, then (LE32 marker=1, LE32 offset) per slice,
+ * followed by slice bytes. Offsets are relative to the end of the slice table.
+ */
+#define V4L2_PIX_FMT_HISTB_RV30 v4l2_fourcc('H', 'R', '3', '0')
 #define V4L2_PIX_FMT_CPIA1    v4l2_fourcc('C', 'P', 'I', 'A') /* cpia1 YUV */
 #define V4L2_PIX_FMT_WNVA     v4l2_fourcc('W', 'N', 'V', 'A') /* Winnov hw compress */
 #define V4L2_PIX_FMT_SN9C10X  v4l2_fourcc('S', '9', '1', '0') /* SN9C10x compression */
@@ -1899,6 +1924,10 @@ struct v4l2_ext_control {
 		struct v4l2_ctrl_hevc_slice_params __user *p_hevc_slice_params;
 		struct v4l2_ctrl_hevc_scaling_matrix __user *p_hevc_scaling_matrix;
 		struct v4l2_ctrl_hevc_decode_params __user *p_hevc_decode_params;
+		struct v4l2_ctrl_avs_sequence __user *p_avs_sequence;
+		struct v4l2_ctrl_avs_picture __user *p_avs_picture;
+		struct v4l2_ctrl_avs_slice_params __user *p_avs_slice_params;
+		struct v4l2_ctrl_avs_decode_params __user *p_avs_decode_params;
 		struct v4l2_ctrl_av1_sequence __user *p_av1_sequence;
 		struct v4l2_ctrl_av1_tile_group_entry __user *p_av1_tile_group_entry;
 		struct v4l2_ctrl_av1_frame __user *p_av1_frame;
@@ -1986,6 +2015,11 @@ enum v4l2_ctrl_type {
 	V4L2_CTRL_TYPE_AV1_TILE_GROUP_ENTRY = 0x281,
 	V4L2_CTRL_TYPE_AV1_FRAME	    = 0x282,
 	V4L2_CTRL_TYPE_AV1_FILM_GRAIN	    = 0x283,
+
+	V4L2_CTRL_TYPE_AVS_SEQUENCE	    = 0x0290,
+	V4L2_CTRL_TYPE_AVS_PICTURE	    = 0x0291,
+	V4L2_CTRL_TYPE_AVS_SLICE_PARAMS     = 0x0292,
+	V4L2_CTRL_TYPE_AVS_DECODE_PARAMS    = 0x0293,
 };
 
 /*  Used in the VIDIOC_QUERYCTRL ioctl for querying controls */
