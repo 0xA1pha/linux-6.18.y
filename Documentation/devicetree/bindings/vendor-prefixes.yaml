@@ -301,6 +301,8 @@ patternProperties:
     description: Check Point Software Technologies Ltd.
   "^chefree,.*":
     description: Chefree Technology Corp.
+  "^chinamobile,.*":
+    description: China Mobile Communications Group Co., Ltd.
   "^chipidea,.*":
     description: Chipidea, Inc
   "^chipone,.*":
@@ -449,6 +451,8 @@ patternProperties:
     description: DaSheng, Inc.
   "^dserve,.*":
     description: dServe Technology B.V.
+  "^dvbip,.*":
+    description: DVB-IP community project
   "^dynaimage,.*":
     description: Dyna-Image
   "^ea,.*":
@@ -652,6 +656,8 @@ patternProperties:
     description: Global Mixed-mode Technology, Inc.
   "^gocontroll,.*":
     description: GOcontroll Modular Embedded Electronics B.V.
+  "^goke,.*":
+    description: Goke Microelectronics Co., Ltd.
   "^goldelico,.*":
     description: Golden Delicious Computers GmbH & Co. KG
   "^goodix,.*":
@@ -1327,6 +1333,8 @@ patternProperties:
     description: Quanta Computer Inc.
   "^radxa,.*":
     description: Radxa
+  "^rafael,.*":
+    description: Rafael Micro, Inc.
   "^raidsonic,.*":
     description: RaidSonic Technology GmbH
   "^ralink,.*":

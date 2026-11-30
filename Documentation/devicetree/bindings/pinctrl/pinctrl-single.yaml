@@ -36,6 +36,7 @@ properties:
       - items:
           - enum:
               - marvell,pxa1908-padconf
+          - const: hisilicon,hi3798cv200-pinconf
           - const: pinconf-single
 
   reg:

@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/phy/goke,gk6323v100c-usb2-phy.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Goke GK6323V100C USB2 PHY complex
+
+maintainers:
+  - hiper25 <whydonit@gmail.com>
+
+description: |
+  The companion EHCI and OHCI controllers consume one shared PHY. The
+  three analog blocks, reference clocks, and resets are initialized as a
+  unit. This binding does not describe board VBUS or USB role switching.
+
+properties:
+  compatible:
+    const: goke,gk6323v100c-usb2-phy
+
+  reg:
+    items:
+      - description: First PHY block at 0xf9865000
+      - description: Second PHY block at 0xf9866000
+      - description: Third PHY block at 0xf9960000
+
+  '#phy-cells':
+    const: 0
+
+  goke,crg-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Clock and reset syscon containing offsets 0xb8 and 0xbc.
+
+  goke,peri-syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Peripheral syscon containing USB control at offset 0x12c.
+
+required:
+  - compatible
+  - reg
+  - '#phy-cells'
+  - goke,crg-syscon
+  - goke,peri-syscon
+
+additionalProperties: false
+...

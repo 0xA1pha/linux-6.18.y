@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/arm/goke.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Goke ARM64 Platforms
+
+description: |
+  The China Mobile CM311-5S-ZG uses the GK6323V100C with GICv3 and
+  PSCI over SMC. Linux relies on the original BL31 firmware; the
+  Hi3798MV310 boot handoff is not interchangeable.
+
+  The gk6323v100c-cm311-5s board DT and cm311_5s_defconfig cover both
+  the internal Ethernet PHY and eMMC. The controller derives its CIU rate
+  from the stock CRG clock selection and uses legacy eMMC timing.
+  The GK6323 CPU and Mali-450 GPU use different clocks but share a PWM
+  supply. The board limits CPU OPPs to 1.2 GHz and applies passive cooling
+  to both devices through its on-die temperature sensor.
+  The defconfig also enables modules and the kernel interfaces needed by
+  Debian userspace, including control groups and Unix domain sockets.
+  A RAM-only test may disable MMC and the block layer in its build
+  configuration and provide an initramfs containing /init.
+
+maintainers:
+  - hiper25 <whydonit@gmail.com>
+
+properties:
+  $nodename:
+    const: '/'
+
+  compatible:
+    items:
+      - const: chinamobile,cm311-5s-zg
+      - const: goke,gk6323v100c
+
+additionalProperties: true

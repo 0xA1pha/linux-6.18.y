@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/hisilicon,hi3798cv200-pm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: HiSilicon Hi3798CV200 resident-monitor standby and IR-only soft-off
+
+maintainers:
+  - Wei Xu <xuwei5@hisilicon.com>
+  - hiper25 <whydonit@gmail.com>
+
+description: |
+  Hi3798CV200 integration with the CVPM ABI 2 resident EL3 monitor
+  and the CV200 C51 standby controller. The monitor supplies PSCI CPU
+  lifecycle and SYSTEM_OFF operations; this device owns platform suspend
+  and IR-only soft-off policy and the versioned CVPM SiP interface.
+  It must not be enabled with a spin-table-only cold
+  handoff or an unrelated vendor monitor. Wakeup policy is restricted to
+  the capabilities returned by that monitor. The timeout is a C51 relative
+  countdown, not a battery-backed RTC alarm. Enabling this node does not
+  make unsupported secure firmware, OEM authority, MCU ownership or board
+  wake routes available. The host rejects an absent or incompatible CVPM
+  QUERY response instead of installing suspend and sys-off handlers.
+  ABI 2 requires IR, timer and SYSTEM_OFF capabilities (0x7). Probe only
+  discovers the monitor; C51 is not loaded or started until a transition.
+  Shutdown uses an explicitly configured IR key and requests IR-only wake
+  with timeout=0xffffffff; it never inherits the configured suspend timeout
+  or changes timed suspend behavior. BSP C51 firmware implements this as a
+  roughly 136-year countdown, not hardware timer shutdown or infinite timer
+  suppression. Soft-off does not retain DDR or return to Linux; IR wake
+  resets the system for a cold boot.
+  Missing IR configuration or failed preparation/entry is diagnosed and
+  ends in a terminal halt, not a restart or a claim of power removal.
+  The platform must retain power to the standby controller and IR receiver.
+  No board power GPIO or remote key is inferred.
+
+properties:
+  compatible:
+    const: hisilicon,hi3798cv200-pm
+
+  system-power-controller:
+    type: boolean
+
+  hisilicon,suspend-disabled:
+    type: boolean
+    description: |
+      The board cannot safely resume system suspend. Keep IR-only soft-off
+      available, but do not register the platform suspend path. Reject system
+      suspend requests, including suspend-to-idle, before freezing tasks or
+      suspending devices. This does not disable CPU idle or CPU hotplug.
+
+  hisilicon,wakeup-timeout-sec:
+    minimum: 0
+    maximum: 4294967294
+    default: 30
+    description: |
+      Initial relative timer wakeup in seconds. Zero clears the timer policy
+      bit and is valid only when another supported wake source is configured.
+      This passes 0xffffffff to BSP C51 firmware: a roughly 136-year
+      countdown, not hardware timer shutdown. A nonzero timeout provides
+      relative timer wake without requiring IR.
+      This configured timeout is used only for suspend, not inherited by soft-off.
+
+  hisilicon,ir-power-key:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    description: |
+      Raw low and high IR words compared by the selected C51 firmware.
+      These are not Linux rc-core scancodes. Omit the property until the
+      actual remote encoding has been established for this board. The
+      property enables IR wakeup in addition to any configured timer.
+      Shutdown requires this key or an explicit IR-enabled sysfs policy.
+      Omitting both still permits timed suspend but power-off is diagnosed
+      as missing a key and terminates in a halt. Soft-off requests IR-only
+      wake and reset into a cold boot, rather than returning from suspend.
+
+required:
+  - compatible
+  - system-power-controller
+
+additionalProperties: false
+
+examples:
+  - |
+    standby-controller {
+        compatible = "hisilicon,hi3798cv200-pm";
+        system-power-controller;
+        hisilicon,wakeup-timeout-sec = <30>;
+    };
+...

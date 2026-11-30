@@ -13,8 +13,11 @@ allOf:
 
 properties:
   compatible:
-    enum:
-      - hisilicon,hix5hd2-i2c
+    oneOf:
+      - const: hisilicon,hix5hd2-i2c
+      - items:
+          - const: hisilicon,hi3798cv200-i2c
+          - const: hisilicon,hix5hd2-i2c
 
   reg:
     maxItems: 1
@@ -28,6 +31,14 @@ properties:
   clock-frequency:
     description: Desired I2C bus frequency in Hz
     default: 100000
+
+  resets:
+    maxItems: 1
+
+  hisilicon,force-polling:
+    type: boolean
+    description:
+      Poll the controller status register instead of waiting for interrupts.
 
 required:
   - compatible

@@ -12,8 +12,10 @@ maintainers:
 properties:
   compatible:
     enum:
+      - goke,gk6323v100c-dw-mshc
       - hisilicon,hi3798cv200-dw-mshc
       - hisilicon,hi3798mv200-dw-mshc
+      - hisilicon,hi3798mv310-dw-mshc
 
   reg:
     maxItems: 1
@@ -22,13 +24,15 @@ properties:
     maxItems: 1
 
   clocks:
+    minItems: 1
     items:
-      - description: bus interface unit clock
       - description: card interface unit clock
+      - description: bus interface unit clock
       - description: card input sample phase clock
       - description: controller output drive phase clock
 
   clock-names:
+    minItems: 1
     items:
       - const: ciu
       - const: biu
@@ -38,11 +42,62 @@ properties:
   hisilicon,sap-dll-reg:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     description: |
-      DWMMC core on Hi3798MV2x SoCs has a delay-locked-loop(DLL) attached to card data input path.
-      It is integrated into CRG core on the SoC and has to be controlled during tuning.
+      DWMMC cores on Hi3798MV200 and Hi3798MV310 SoCs have a delay-locked
+      loop (DLL) attached to the card data input path. It is integrated into
+      the CRG core on the SoC and has to be controlled during tuning.
     items:
-      - description: A phandle pointed to the CRG syscon node
-      - description: Sample DLL register offset in CRG address space
+      - items:
+          - description: A phandle pointed to the CRG syscon node
+          - description: Sample DLL register offset in CRG address space
+  hisilicon,io-voltage-reg:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: |
+      A phandle to the system controller and the register offset whose bit 0
+      reports the eMMC I/O voltage selected by the board. A set bit reports
+      1.8 V and a clear bit reports 3.3 V. The driver uses the read-only value
+      to select the captured DDR52 sample phase; it never changes the voltage.
+    items:
+      - items:
+          - description: A phandle to the system controller syscon node
+          - description: I/O voltage status register offset
+
+  hisilicon,hs400-strobe-reg:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: |
+      CRG syscon register containing the CV200 HS400 data-strobe enable
+      bit and delay field. The driver either inherits a bootloader-qualified
+      delay or tunes phases 1 through 15 with repeated EXT_CSD reads.
+    items:
+      - items:
+          - description: A phandle to the CRG syscon node
+          - description: HS400 data-strobe register offset
+  hisilicon,inherit-boot-tuning:
+    type: boolean
+    description: |
+      Preserve the HS200 sample phase and HS400 data-strobe delay qualified by
+      the bootloader when they are usable. The driver captures both values
+      before its first timing transition and validates the sample phase with
+      CMD21. A stale or invalid hand-off is not fatal: Linux disables
+      inheritance and actively retunes the sample and data-strobe windows.
+      Validated values are restored whenever the card returns to HS400.
+
+  hisilicon,hold-reset-on-reboot:
+    type: boolean
+    description: |
+      Hold the non-removable eMMC's active-low reset output asserted after
+      normal card shutdown, before a system restart. Some CV200 boards need
+      this handoff even when power-off notification completed successfully.
+      The next bootloader must release the reset during card initialization.
+      Requires a card with hardware reset already enabled; the driver never
+      changes RST_N_FUNCTION. Suspend and system power-off are unaffected.
+
+dependencies:
+  hisilicon,inherit-boot-tuning:
+    - hisilicon,hs400-strobe-reg
+    - hisilicon,io-voltage-reg
+  hisilicon,hold-reset-on-reboot:
+    - non-removable
+    - cap-mmc-hw-reset
 
 required:
   - compatible
@@ -57,11 +112,35 @@ allOf:
   - if:
       properties:
         compatible:
+          const: goke,gk6323v100c-dw-mshc
+    then:
+      properties:
+        clocks:
+          maxItems: 2
+        clock-names:
+          maxItems: 2
+    else:
+      properties:
+        clocks:
+          minItems: 4
+        clock-names:
+          minItems: 4
+
+  - if:
+      properties:
+        compatible:
           contains:
-            const: hisilicon,hi3798mv200-dw-mshc
+            enum:
+              - hisilicon,hi3798mv200-dw-mshc
+              - hisilicon,hi3798mv310-dw-mshc
     then:
       required:
         - hisilicon,sap-dll-reg
+      properties:
+        hisilicon,io-voltage-reg: false
+        hisilicon,hs400-strobe-reg: false
+        hisilicon,inherit-boot-tuning: false
+        hisilicon,hold-reset-on-reboot: false
     else:
       properties:
         hisilicon,sap-dll-reg: false
@@ -84,14 +163,20 @@ examples:
         clock-names = "ciu", "biu", "ciu-sample", "ciu-drive";
         resets = <&crg 0xa0 4>;
         reset-names = "reset";
-        pinctrl-names = "default";
-        pinctrl-0 = <&emmc_pins_1 &emmc_pins_2
-                     &emmc_pins_3 &emmc_pins_4>;
+        hisilicon,io-voltage-reg = <&sysctrl 0xf4>;
+        hisilicon,hs400-strobe-reg = <&crg 0x290>;
+        hisilicon,inherit-boot-tuning;
+        pinctrl-names = "default", "hs200", "hs400";
+        pinctrl-0 = <&emmc_pins_1>;
+        pinctrl-1 = <&emmc_hs200_pins>;
+        pinctrl-2 = <&emmc_hs400_pins>;
         fifo-depth = <256>;
-        clock-frequency = <200000000>;
+        clock-frequency = <150000000>;
+        max-frequency = <150000000>;
         cap-mmc-highspeed;
         mmc-ddr-1_8v;
         mmc-hs200-1_8v;
+        mmc-hs400-1_8v;
         non-removable;
         bus-width = <8>;
     };

@@ -24,7 +24,8 @@ Required Properties:
 Each clock is assigned an identifier and client nodes use this identifier
 to specify the clock which they consume.
 
-All these identifier could be found in <dt-bindings/clock/hi3519-clock.h>.
+See <dt-bindings/clock/hi3519-clock.h> for Hi3519 clock identifiers,
+and <dt-bindings/clock/histb-clock.h> for Hi3798CV200 clock identifiers.
 
 - #reset-cells: should be 2.
 
@@ -32,6 +33,11 @@ A reset signal can be controlled by writing a bit register in the CRG module.
 The reset specifier consists of two cells. The first cell represents the
 register offset relative to the base address. The second cell represents the
 bit index in the register.
+
+For "hisilicon,hi3798cv200-crg", the second cell may be ORed with
+HI3798CV200_RESET_ACTIVE_LOW from
+<dt-bindings/reset/hisilicon,hi3798cv200-reset.h>. This describes reset bits
+which are cleared to assert reset and set to deassert it.
 
 Example: CRG nodes
 CRG: clock-reset-controller@12010000 {
