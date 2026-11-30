@@ -646,29 +646,83 @@ hdmi_compute_config(const struct drm_connector *connector,
 		    struct drm_connector_state *conn_state,
 		    const struct drm_display_mode *mode)
 {
-	unsigned int max_bpc = clamp_t(unsigned int,
-				       conn_state->max_bpc,
-				       8, connector->max_bpc);
+	unsigned int max_bpc;
+	unsigned int bpc;
 	int ret;
 
-	ret = hdmi_compute_format_bpc(connector, conn_state, mode, max_bpc,
-				      HDMI_COLORSPACE_RGB);
-	if (ret) {
-		if (connector->ycbcr_420_allowed) {
-			ret = hdmi_compute_format_bpc(connector, conn_state,
-						      mode, max_bpc,
-						      HDMI_COLORSPACE_YUV420);
-			if (ret)
+	if (!connector->color_format_property) {
+		max_bpc = clamp_t(unsigned int, conn_state->max_bpc,
+				  8, connector->max_bpc);
+		ret = hdmi_compute_format_bpc(connector, conn_state, mode,
+					      max_bpc, HDMI_COLORSPACE_RGB);
+		if (ret) {
+			if (connector->ycbcr_420_allowed) {
+				ret = hdmi_compute_format_bpc(connector,
+							      conn_state, mode,
+							      max_bpc,
+							      HDMI_COLORSPACE_YUV420);
+				if (ret)
+					drm_dbg_kms(connector->dev,
+						    "YUV420 output format doesn't work.\n");
+			} else {
 				drm_dbg_kms(connector->dev,
-					    "YUV420 output format doesn't work.\n");
-		} else {
-			drm_dbg_kms(connector->dev,
-				    "YUV420 output format not allowed for connector.\n");
-			ret = -EINVAL;
+					    "YUV420 output format not allowed for connector.\n");
+				ret = -EINVAL;
+			}
+		}
+		return ret;
+	}
+
+	max_bpc = clamp_t(unsigned int, conn_state->max_requested_bpc,
+			  8, connector->max_bpc);
+	max_bpc &= ~1U;
+
+	switch (conn_state->color_format) {
+	case DRM_CONNECTOR_COLOR_FORMAT_RGB444:
+		return hdmi_compute_format_bpc(connector, conn_state, mode,
+					       max_bpc, HDMI_COLORSPACE_RGB);
+	case DRM_CONNECTOR_COLOR_FORMAT_YCBCR444:
+		return hdmi_compute_format_bpc(connector, conn_state, mode,
+					       max_bpc, HDMI_COLORSPACE_YUV444);
+	case DRM_CONNECTOR_COLOR_FORMAT_YCBCR422:
+		return hdmi_compute_format_bpc(connector, conn_state, mode,
+					       max_bpc, HDMI_COLORSPACE_YUV422);
+	case DRM_CONNECTOR_COLOR_FORMAT_YCBCR420:
+		if (!connector->ycbcr_420_allowed)
+			return -EINVAL;
+		return hdmi_compute_format_bpc(connector, conn_state, mode,
+					       max_bpc, HDMI_COLORSPACE_YUV420);
+	case DRM_CONNECTOR_COLOR_FORMAT_AUTO:
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	/* Prefer full chroma (RGB, then YUV444) before subsampling. */
+	for (bpc = max_bpc; bpc >= 8; bpc -= 2) {
+		if (hdmi_try_format_bpc(connector, conn_state, mode, bpc,
+					HDMI_COLORSPACE_RGB)) {
+			conn_state->hdmi.output_bpc = bpc;
+			conn_state->hdmi.output_format = HDMI_COLORSPACE_RGB;
+			return 0;
+		}
+		if (hdmi_try_format_bpc(connector, conn_state, mode, bpc,
+					HDMI_COLORSPACE_YUV444)) {
+			conn_state->hdmi.output_bpc = bpc;
+			conn_state->hdmi.output_format = HDMI_COLORSPACE_YUV444;
+			return 0;
 		}
 	}
 
-	return ret;
+	if (!hdmi_compute_format_bpc(connector, conn_state, mode,
+				     max_bpc, HDMI_COLORSPACE_YUV422))
+		return 0;
+
+	if (connector->ycbcr_420_allowed)
+		return hdmi_compute_format_bpc(connector, conn_state, mode,
+					       max_bpc, HDMI_COLORSPACE_YUV420);
+
+	return -EINVAL;
 }
 
 static int hdmi_generate_avi_infoframe(const struct drm_connector *connector,
