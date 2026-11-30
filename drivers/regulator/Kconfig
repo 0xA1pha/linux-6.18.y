@@ -1830,4 +1830,16 @@ config REGULATOR_HI3798CV200_PWM
 	  exposes them through the regulator framework so generic OPP, CPUFreq,
 	  and Panfrost drivers can coordinate voltage changes.
 
+config REGULATOR_HI3798MV310
+	bool "Hi3798MV310 and GK6323V100C shared CPU/GPU/Core PWM supply"
+	depends on (ARCH_HISI_HISTB || ARCH_GOKE) && OF && CPU_FREQ
+	select PM_OPP
+	help
+	  Arbitrate the shared CPU/GPU/Core PWM supply using the highest
+	  consumer vote and the voltage floor for the current CPU rate.
+	  Calibrated CPU operating points use OTP and HPM data with cold
+	  margins. Missing calibration, unknown rates and the 1.6 GHz CPU
+	  point retain the conservative 1.25 V ceiling. GPU operating points
+	  also use 1.25 V because GPU voltage characterization is unavailable.
+
 endif
