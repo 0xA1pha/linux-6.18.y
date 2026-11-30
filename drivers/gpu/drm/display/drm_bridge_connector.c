@@ -776,6 +776,9 @@ struct drm_connector *drm_bridge_connector_init(struct drm_device *drm,
 		return ERR_PTR(-EINVAL);
 
 	if (bridge_connector->bridge_hdmi) {
+		if (bridge_connector->bridge_hdmi->color_format_property)
+			connector->ycbcr_420_allowed =
+				!!(supported_formats & BIT(HDMI_COLORSPACE_YUV420));
 		if (!connector->ycbcr_420_allowed)
 			supported_formats &= ~BIT(HDMI_COLORSPACE_YUV420);
 
@@ -839,6 +842,14 @@ struct drm_connector *drm_bridge_connector_init(struct drm_device *drm,
 						       bridge->hdmi_cec_adapter_name,
 						       bridge->hdmi_cec_available_las,
 						       bridge->hdmi_cec_dev);
+		if (ret)
+			return ERR_PTR(ret);
+	}
+
+	if (bridge_connector->bridge_hdmi &&
+	    bridge_connector->bridge_hdmi->color_format_property) {
+		ret = drm_connector_attach_color_format_property(connector,
+							 supported_formats);
 		if (ret)
 			return ERR_PTR(ret);
 	}
