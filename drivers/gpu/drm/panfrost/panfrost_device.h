@@ -38,11 +38,15 @@ enum panfrost_drv_comp_bits {
  * @GPU_PM_VREG_OFF: Allow turning off regulators during system suspend
  * @GPU_PM_RT: Allow disabling clocks and asserting the reset control during
  *  system runtime suspend
+ * @GPU_PM_KEEP_L2_ON: Keep the platform L2 cache powered during runtime idle
+ * @GPU_PM_RESET_LOW_FREQ: Reset above 400 MHz at 200 MHz, preserving voltage
  */
 enum panfrost_gpu_pm {
 	GPU_PM_CLK_DIS,
 	GPU_PM_VREG_OFF,
-	GPU_PM_RT
+	GPU_PM_RT,
+	GPU_PM_KEEP_L2_ON,
+	GPU_PM_RESET_LOW_FREQ,
 };
 
 /**
@@ -103,6 +107,10 @@ struct panfrost_compatible {
 
 	/* Vendor implementation quirks callback */
 	void (*vendor_quirk)(struct panfrost_device *pfdev);
+	/* Platform setup before the OPP table and GPU registers are initialized. */
+	int (*vendor_init)(struct panfrost_device *pfdev);
+	/* Restore platform context after system sleep, before runtime resume. */
+	int (*vendor_resume)(struct panfrost_device *pfdev);
 
 	/* Allowed PM features */
 	u8 pm_features;
@@ -141,6 +149,7 @@ struct panfrost_device {
 
 	struct panfrost_features features;
 	const struct panfrost_compatible *comp;
+	void *vendor_data;
 	DECLARE_BITMAP(is_suspended, PANFROST_COMP_BIT_MAX);
 
 	spinlock_t as_lock;
@@ -163,6 +172,7 @@ struct panfrost_device {
 		struct workqueue_struct *wq;
 		struct work_struct work;
 		atomic_t pending;
+		atomic_t error;
 	} reset;
 
 	struct mutex shrinker_lock;
@@ -188,6 +198,7 @@ struct panfrost_mmu {
 	struct io_pgtable_ops *pgtbl_ops;
 	struct drm_mm mm;
 	spinlock_t mm_lock;
+	bool single_exec_segment;
 	int as;
 	atomic_t as_count;
 	struct list_head list;
@@ -241,7 +252,9 @@ int panfrost_unstable_ioctl_check(void);
 
 int panfrost_device_init(struct panfrost_device *pfdev);
 void panfrost_device_fini(struct panfrost_device *pfdev);
-void panfrost_device_reset(struct panfrost_device *pfdev);
+int panfrost_device_reset(struct panfrost_device *pfdev);
+int panfrost_hi3798cv200_init(struct panfrost_device *pfdev);
+int panfrost_hi3798cv200_resume(struct panfrost_device *pfdev);
 
 extern const struct dev_pm_ops panfrost_pm_ops;
 
