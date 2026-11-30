@@ -45,12 +45,22 @@ config PHY_HI3670_PCIE
 
 config PHY_HISTB_COMBPHY
 	tristate "HiSilicon STB SoCs COMBPHY support"
-	depends on (ARCH_HISI && ARM64) || COMPILE_TEST
+	depends on (ARCH_HISI && ARM64) || (SOC_HI3798CV200 && ARM) || COMPILE_TEST
 	select GENERIC_PHY
 	select MFD_SYSCON
 	help
 	  Enable this to support the HISILICON STB SoCs COMBPHY.
 	  If unsure, say N.
+
+config PHY_HI3798MV310_USB2
+	tristate "Hi3798MV310 and GK6323V100C USB2 PHY support"
+	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
+	depends on OF && HAS_IOMEM
+	select GENERIC_PHY
+	select MFD_SYSCON
+	help
+	  Enable the direct-MMIO USB2 PHY on Hi3798MV310 or GK6323V100C.
+	  Each SoC sequences the clocks and resets of its ports together.
 
 config PHY_HISI_INNO_USB2
 	tristate "HiSilicon INNO USB2 PHY support"
