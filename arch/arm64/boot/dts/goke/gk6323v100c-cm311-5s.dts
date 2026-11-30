@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
+#include "gk6323v100c.dtsi"
+
+/ {
+	model = "China Mobile CM311-5S-ZG";
+	compatible = "chinamobile,cm311-5s-zg", "goke,gk6323v100c";
+
+	aliases {
+		ethernet0 = &ethernet;
+		mmc0 = &emmc;
+		mmc1 = &sdio;
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	wlan_pwrseq: mmc-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		/* The stock detector drives GPIO4_3 low, then high. */
+		reset-gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+		post-power-on-delay-ms = <100>;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led-0 {
+			gpios = <&gpio5 4 GPIO_ACTIVE_HIGH>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			default-state = "on";
+		};
+
+		led-1 {
+			gpios = <&gpio5 0 GPIO_ACTIVE_HIGH>;
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_STATUS;
+			default-state = "off";
+		};
+	};
+
+	/* The reference firmware exposes 1792 MiB to Linux on this board. */
+	memory@0 {
+		device_type = "memory";
+		reg = <0 0 0 0x70000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* U-Boot publishes the BL31 parameter pointers at physical 0. */
+		handoff@0 {
+			reg = <0 0 0 0x1000>;
+			no-map;
+		};
+
+		/* Keep the complete stock BL31 load window out of Linux RAM. */
+		bl31@8020000 {
+			reg = <0 0x08020000 0 0x00200000>;
+			no-map;
+		};
+
+		/* Reusable media CMA pool (384 MiB) for 1080p Main10 / 4K VDH + VPSS + VENC. */
+		media_smmu_mem: media-smmu@30000000 {
+			compatible = "shared-dma-pool";
+			reg = <0 0x30000000 0 0x18000000>;
+			reusable;
+			linux,cma-default;
+		};
+	};
+
+	sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "CM311-5S-HDMI";
+
+		simple-audio-card,cpu {
+			sound-dai = <&aiao 2>;
+		};
+
+		simple-audio-card,codec {
+			sound-dai = <&hdmi>;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&emmc {
+	bus-width = <8>;
+	max-frequency = <12500000>;
+	non-removable;
+	status = "okay";
+};
+
+&usb2_phy {
+	status = "okay";
+};
+
+&ohci {
+	status = "okay";
+};
+
+&ehci {
+	status = "okay";
+};
+
+&gpio4 {
+	status = "okay";
+};
+
+&gpio5 {
+	status = "okay";
+};
+
+&sdio {
+	bus-width = <4>;
+	max-frequency = <25000000>;
+	mmc-pwrseq = <&wlan_pwrseq>;
+	post-power-on-delay-ms = <100>;
+	non-removable;
+	no-sd;
+	no-mmc;
+	status = "okay";
+};
+
+&ir {
+	status = "okay";
+};
+
+&watchdog {
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+
+&vdec {
+	memory-region = <&media_smmu_mem>;
+	status = "okay";
+};
+
+&jpgd {
+	status = "okay";
+};
+
+&png {
+	status = "okay";
+};
+
+&venc {
+	memory-region = <&media_smmu_mem>;
+	status = "okay";
+};
+
+&vpss {
+	memory-region = <&media_smmu_mem>;
+	status = "okay";
+};
+
+&vdp {
+	status = "okay";
+};
+
+&aiao {
+	hisilicon,spdif-tx-channel = <0>;
+	hisilicon,spdif-tx-pad = <0>;
+	status = "okay";
+};
+
+&hdmi {
+	status = "okay";
+};
+
+&ethernet {
+	phy-handle = <&internal_phy>;
+	phy-mode = "mii";
+	status = "okay";
+
+	mdio {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		internal_phy: ethernet-phy@2 {
+			reg = <2>;
+		};
+	};
+};
