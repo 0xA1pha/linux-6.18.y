@@ -1842,4 +1842,12 @@ config REGULATOR_HI3798MV310
 	  point retain the conservative 1.25 V ceiling. GPU operating points
 	  also use 1.25 V because GPU voltage characterization is unavailable.
 
+config REGULATOR_HI3798MV310_SD_IO
+	tristate "Hi3798MV310 SD 3.3 V I/O supply"
+	depends on ARCH_HISI_HISTB && OF
+	select MFD_SYSCON
+	help
+	  Control the SD0 I/O supply through PERI_SD_LDO. This driver
+	  supports 3.3 V signalling; it does not enable UHS voltage switching.
+
 endif
