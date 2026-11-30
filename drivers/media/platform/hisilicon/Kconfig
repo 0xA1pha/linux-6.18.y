@@ -9,3 +9,20 @@ config VIDEO_HISTB_MEDIA_SMMU
 	help
 	  Shared CV200 media-SMMU page-table lifecycle used by the HiVXE
 	  clients. This is an internal kernel component, not the legacy MMZ ABI.
+
+config VIDEO_HISTB_VPSS
+	tristate "HiSilicon HiSTB video post-processing engines"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
+	depends on HAS_DMA && OF
+	select VIDEO_HISTB_MEDIA_SMMU
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Support the native CV200, MV310 and opt-in GK6323 linear VPSS paths for
+	  converting decoder surfaces into linear frames. The GK6323 path is limited
+	  to progressive linear NV12/NV21 crop/scale/writeback; tile, 10-bit, DEI,
+	  MCDI, compression and rotation require separate hardware evidence.
+
+	  To compile this driver as a module, choose M here. The module will be
+	  called histb-vpss.
