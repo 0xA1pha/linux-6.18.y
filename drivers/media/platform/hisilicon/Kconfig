@@ -59,3 +59,19 @@ config VIDEO_HISTB_VDEC
 
 	  To compile this driver as a module, choose M here. The module will be
 	  called histb-vdec.
+
+config VIDEO_GK6323_VDEC
+	tristate "Goke GK6323V100C VDH video decoder"
+	depends on V4L_MEM2MEM_DRIVERS && MEDIA_CONTROLLER
+	depends on ARCH_GOKE || COMPILE_TEST
+	depends on HAS_DMA && OF
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	select VIDEOBUF2_VMALLOC
+	help
+	  Support the Goke GK6323V100C VDH (V5R7B5) video decoder through
+	  V4L2 stateless requests. Kept isolated from
+	  the HiSilicon CV200/MV310 histb-vdec driver.
+
+	  To compile this driver as a module, choose M here. The module will be
+	  called gk-vdec.

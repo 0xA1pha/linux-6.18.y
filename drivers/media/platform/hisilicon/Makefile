@@ -7,3 +7,4 @@ histb-vdec-y := histb-vdec-core.o histb-vdec-tables.o histb-vdec-v5r6.o \
 		histb-vdec-avs2.o histb-vdec-mpeg1.o histb-vdec-mpeg4.o \
 		histb-vdec-vc1.o histb-vdec-mvc.o histb-vdec-mvc-ingress.o \
 		histb-vdec-vp6.o histb-vdec-rv.o
+obj-$(CONFIG_VIDEO_GK6323_VDEC) += gk-vdec/
