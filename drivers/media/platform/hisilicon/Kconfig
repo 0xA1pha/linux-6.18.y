@@ -95,3 +95,21 @@ config VIDEO_HISTB_VENC
 
 	  To compile this driver as a module, choose M here. The module will be
 	  called histb-venc.
+
+config VIDEO_HISTB_JPGD
+	tristate "HiSilicon HiSTB JPEG decoder"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
+	depends on HAS_DMA && OF
+	select V4L2_JPEG_HELPER
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Support the stand-alone JPEG decoder found in HiSilicon Hi3798CV200,
+	  Hi3798MV310 and Goke GK6323V100C SoCs. The V4L2 decoder takes
+	  baseline JPEG and produces raw YUV. CV200 also accepts 8-bit
+	  extended sequential JPEG with a single complete Huffman scan
+	  and 8-bit quantizers.
+
+	  To compile this driver as a module, choose M here. The module will be
+	  called histb-jpgd.
