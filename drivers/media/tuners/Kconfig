@@ -189,6 +189,18 @@ config MEDIA_TUNER_R820T
 	help
 	  Rafael Micro R820T silicon tuner driver.
 
+config MEDIA_TUNER_R858
+	tristate "Rafael Micro R858 dual DVB-C tuner"
+	depends on MEDIA_SUPPORT && DVB_CORE && I2C
+	help
+	  Support the R858 dual receiver with a 24 MHz reference, DVB-C Annex A,
+	  8 MHz channels and 5 MHz or 5.5 MHz IF. Both I2C endpoints must be
+	  described by the board driver for shared crystal, LNA and calibration
+	  resources.
+
+	  This independently written Linux implementation is GPL licensed.
+	  Hardware-reference attribution does not relicense Rafael's sources.
+
 config MEDIA_TUNER_SI2157
 	tristate "Silicon Labs Si2157 silicon tuner"
 	depends on MEDIA_SUPPORT && I2C
