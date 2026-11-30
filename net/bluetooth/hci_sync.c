@@ -4500,7 +4500,8 @@ static int hci_setup_link_policy_sync(struct hci_dev *hdev)
 		link_policy |= HCI_LP_HOLD;
 	if (lmp_sniff_capable(hdev))
 		link_policy |= HCI_LP_SNIFF;
-	if (lmp_park_capable(hdev))
+	/* Core 5.0 removed Park State and reserved its link policy bit. */
+	if (hdev->hci_ver < BLUETOOTH_VER_5_0 && lmp_park_capable(hdev))
 		link_policy |= HCI_LP_PARK;
 
 	cp.policy = cpu_to_le16(link_policy);
@@ -5105,6 +5106,7 @@ static int hci_le_set_write_def_data_len_sync(struct hci_dev *hdev)
 static int hci_le_set_default_phy_sync(struct hci_dev *hdev)
 {
 	struct hci_cp_le_set_default_phy cp;
+	int err;
 
 	if (!(hdev->commands[35] & 0x20)) {
 		/* If the command is not supported it means only 1M PHY is
@@ -5132,8 +5134,15 @@ static int hci_le_set_default_phy_sync(struct hci_dev *hdev)
 		cp.rx_phys |= HCI_LE_SET_PHY_CODED;
 	}
 
-	return __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_DEFAULT_PHY,
-				     sizeof(cp), &cp, HCI_CMD_TIMEOUT);
+	err = __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_DEFAULT_PHY,
+				    sizeof(cp), &cp, HCI_CMD_TIMEOUT);
+	if (err == -EBADRQC) {
+		hdev->le_tx_def_phys = HCI_LE_SET_PHY_1M;
+		hdev->le_rx_def_phys = HCI_LE_SET_PHY_1M;
+		return 0;
+	}
+
+	return err;
 }
 
 static const struct hci_init_stage le_init4[] = {

@@ -45,6 +45,7 @@
 #define BLUETOOTH_VER_2_0	3
 #define BLUETOOTH_VER_2_1	4
 #define BLUETOOTH_VER_4_0	6
+#define BLUETOOTH_VER_5_0	9
 
 /* Reserv for core and drivers use */
 #define BT_SKB_RESERVE	8
