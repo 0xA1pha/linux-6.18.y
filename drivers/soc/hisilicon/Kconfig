@@ -21,4 +21,52 @@ config KUNPENG_HCCS
 	  health status and port information of HCCS, or reducing system
 	  power consumption on Kunpeng SoC.
 
+config SOC_HI3798CV200
+	bool "HiSilicon Hi3798CV200 SoC support"
+	help
+	  Enable SoC-specific integration for the HiSilicon Hi3798CV200.
+	  This gates extensions to shared HiSilicon and ARM peripheral drivers
+	  so builds for other SoCs retain their upstream behavior. Runtime
+	  compatible data still selects each hardware-specific operation.
+
+config HI3798CV200_PM
+	bool "HiSilicon Hi3798CV200 deep standby and IR-only soft-off"
+	depends on SOC_HI3798CV200 && ARM64 && OF
+	depends on SUSPEND && ARM_PSCI_FW && HOTPLUG_CPU
+	depends on RTC_CLASS=y && RTC_HCTOSYS
+	help
+	  Enable memory-retaining whole-system standby and IR-only soft-off on
+	  Hi3798CV200 platforms using the CVPM ABI 2 resident EL3 monitor and C51.
+	  Requires an enabled hisilicon,hi3798cv200-pm device-tree node with
+	  system-power-controller and matching boot firmware. Missing or
+	  unsupported firmware does not acquire suspend or sys-off handlers;
+	  secure firmware authority and board wake routing remain prerequisites.
+	  Wake configuration is root-only sysfs, initially a 30-second timer
+	  for suspend unless overridden in the device tree; no IR key is guessed.
+	  Shutdown reuses an explicitly configured IR key, requests IR-only wake
+	  with timeout=0xffffffff rather than inheriting the suspend timeout,
+	  and invokes PSCI SYSTEM_OFF without DDR retention or Linux resume.
+	  BSP C51 firmware implements 0xffffffff as a roughly 136-year
+	  countdown, not hardware timer shutdown or infinite suppression.
+	  IR wake resets the system for a cold boot. Missing IR keys,
+	  preparation errors or an unexpected SYSTEM_OFF return cause a reported
+	  terminal halt, not a restart or a claim that power was removed.
+	  Probe does not load or start C51. The platform must retain power to
+	  the standby controller and IR receiver while the main system is off.
+
+config HI3798CV200_POWERKEY
+	bool "Hi3798CV200 kernel-default IR power-key policy"
+	depends on HI3798CV200_PM && INPUT=y
+	help
+	  Handle only KEY_POWER from the Hi3798CV200 IR controller after CVPM
+	  firmware validation. By default a short release requests deep suspend
+	  (ignored on suspend-disabled boards), and a continuous five-second hold
+	  requests orderly, non-forced poweroff. Other IR keys are unaffected.
+	  Root may atomically change actions and hold time or transfer ownership
+	  to userspace through the standby-controller's power_key_policy sysfs
+	  attribute. Kernel-owned events are filtered before evdev/logind.
+	  Direct kernel suspend does not run logind inhibitors or systemd sleep
+	  hooks; select userspace ownership when those integrations are required.
+	  Disabling this option retains the independent CVPM standby/sys-off ABI.
+
 endmenu
