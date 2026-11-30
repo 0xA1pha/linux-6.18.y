@@ -609,6 +609,14 @@ config DVB_AU8522_V4L
 	  An ATSC 8VSB, QAM64/256 & NTSC demodulator module. Say Y when
 	  you want to enable ATV demodulation support for this frontend.
 
+config DVB_AVL6381
+	tristate "Availink AVL6381 DTMB"
+	depends on DVB_CORE && I2C
+	default m if !MEDIA_SUBDRV_AUTOSELECT
+	help
+	  An Availink AVL6381 DTMB-T demodulator module, found in IT9303
+	  based DTMB USB sticks.
+
 config DVB_BCM3510
 	tristate "Broadcom BCM3510"
 	depends on DVB_CORE && I2C
