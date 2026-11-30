@@ -151,6 +151,11 @@ config ARCH_LG1K
 	help
 	  This enables support for LG Electronics LG1K SoC Family
 
+config ARCH_GOKE
+	bool "Goke SoC Family"
+	help
+	  Enable ARM64 devicetrees for Goke set-top box SoCs.
+
 config ARCH_HISI
 	bool "Hisilicon SoC Family"
 	select ARM_TIMER_SP804
@@ -158,6 +163,14 @@ config ARCH_HISI
 	select PINCTRL
 	help
 	  This enables support for Hisilicon ARMv8 SoC family
+
+config ARCH_HISI_HISTB
+	bool "HiSilicon HiSTB platforms"
+	select ARCH_HISI
+	help
+	  Enable support for HiSilicon set-top-box platforms and their
+	  additional board devicetrees. Device-specific electrical policy
+	  remains selected by each board devicetree.
 
 config ARCH_KEEMBAY
 	bool "Keem Bay SoC"
