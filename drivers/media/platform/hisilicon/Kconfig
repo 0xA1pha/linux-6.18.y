@@ -130,3 +130,23 @@ config VIDEO_HISTB_JPGE
 
 	  To compile this driver as a module, choose M here. The module will be
 	  called histb-jpge.
+
+config VIDEO_HISTB_PNG
+	tristate "HiSilicon HiSTB PNG decoder"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
+	depends on HAS_DMA && OF
+	select CRC32
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Support the PNG hardware decoder found in Hi3798CV200,
+	  Hi3798MV310 and GK6323V100C. Each OUTPUT buffer contains one
+	  complete PNG file with fourcc 'PNG '; CAPTURE provides RGBA32 pixels
+	  with a 16-byte-aligned stride. Both queue dimensions must match the
+	  PNG IHDR before buffers are allocated.
+	  Supports noninterlaced 8-bit grayscale, RGB, grayscale-alpha and RGBA.
+	  Indexed, sub-8-bit, 16-bit, interlaced and animated PNGs are rejected.
+
+	  To compile this driver as a module, choose M here. The module will be
+	  called histb-png.
