@@ -38,6 +38,14 @@ config NVMEM_AN8855_EFUSE
 
 	  This driver can also be built as a module. If so, the module will
 	  be called nvmem-an8855-efuse.
+config NVMEM_HI3798MV310_OTP
+	tristate "Hi3798MV310 and GK6323V100C read-only calibration OTP"
+	depends on ARCH_HISI_HISTB || ARCH_GOKE || COMPILE_TEST
+	depends on OF && HAS_IOMEM
+	help
+	  Read the temperature calibration word and whitelisted CPU voltage
+	  calibration bytes from the OTPv200 controller. Other OTP contents,
+	  including device identifiers and key material, are not exposed.
 
 config NVMEM_APPLE_EFUSES
 	tristate "Apple eFuse support"
