@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Device Tree Include for MStar / MediaTek MSO9385 (C2P / pineapple) SoC
+ */
+
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	interrupt-parent = <&gic>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	cpus {
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x0 0x0>;
+			enable-method = "mstar-spin-table";
+			cpu-release-addr = <0x0 0x100510>;
+		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x0 0x1>;
+			enable-method = "mstar-spin-table";
+			cpu-release-addr = <0x0 0x100510>;
+		};
+
+		cpu2: cpu@2 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x0 0x2>;
+			enable-method = "mstar-spin-table";
+			cpu-release-addr = <0x0 0x100510>;
+		};
+
+		cpu3: cpu@3 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x0 0x3>;
+			enable-method = "mstar-spin-table";
+			cpu-release-addr = <0x0 0x100510>;
+		};
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 14 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 11 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 10 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_LOW)>;
+		clock-frequency = <12000000>;
+	};
+
+	pmu {
+		compatible = "arm,armv8-pmuv3";
+		interrupts = <GIC_SPI 0x8b IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 0x8d IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 0x8f IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 0x91 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	xtal12m: clock-xtal12m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <12000000>;
+	};
+
+	clk_gpu: clock-gpu {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <600000000>;
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		gic: interrupt-controller@16001000 {
+			compatible = "arm,gic-400";
+			#interrupt-cells = <3>;
+			#address-cells = <0>;
+			interrupt-controller;
+			reg = <0x0 0x16001000 0x0 0x1000>,
+			      <0x0 0x16002000 0x0 0x4000>;
+			interrupts = <GIC_PPI 9 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_HIGH)>;
+		};
+
+		intc_irq0: interrupt-controller@1f203350 {
+			compatible = "mstar,mst-intc";
+			reg = <0x0 0x1f203350 0x0 0x40>;
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			interrupt-parent = <&gic>;
+			mstar,irqs-map-range = <0 63>;
+			mstar,intc-no-eoi;
+		};
+
+		intc_fiq0: interrupt-controller@1f203310 {
+			compatible = "mstar,mst-intc";
+			reg = <0x0 0x1f203310 0x0 0x40>;
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			interrupt-parent = <&gic>;
+			mstar,irqs-map-range = <64 127>;
+		};
+
+		intc_irq1: interrupt-controller@1f202150 {
+			compatible = "mstar,mst-intc";
+			reg = <0x0 0x1f202150 0x0 0x40>;
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			interrupt-parent = <&gic>;
+			mstar,irqs-map-range = <160 191>;
+			mstar,intc-no-eoi;
+		};
+
+		intc_fiq1: interrupt-controller@1f202110 {
+			compatible = "mstar,mst-intc";
+			reg = <0x0 0x1f202110 0x0 0x40>;
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			interrupt-parent = <&gic>;
+			mstar,irqs-map-range = <192 223>;
+		};
+
+		socinfo: socinfo@1f003c00 {
+			compatible = "mstar,mso9385-socinfo";
+			reg = <0x0 0x1f003c00 0x0 0x200>,
+			      <0x0 0x1f203000 0x0 0x200>;
+		};
+
+		wdt: watchdog@1f006000 {
+			compatible = "mstar,mso9385-wdt", "mstar,msc313e-wdt";
+			reg = <0x0 0x1f006000 0x0 0x40>;
+			interrupts-extended = <&intc_fiq0 GIC_SPI 0x02 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal12m>;
+			timeout-sec = <30>;
+		};
+
+		ir: ir@1f007b00 {
+			compatible = "mstar,mso9385-ir";
+			reg = <0x0 0x1f007b00 0x0 0x100>;
+			interrupts-extended = <&intc_fiq0 GIC_SPI 0x1b IRQ_TYPE_LEVEL_HIGH>;
+			mstar,ir-header-code = <0x7f80>;
+			status = "disabled";
+		};
+
+		gpu_pm: power-controller@1f200000 {
+			compatible = "mstar,mso9385-gpu-pm";
+			reg = <0x0 0x1f200000 0x0 0x100000>;
+			#power-domain-cells = <0>;
+		};
+
+		uart0: serial@1f201300 {
+			compatible = "ns16550a";
+			reg = <0x0 0x1f201300 0x0 0x100>;
+			interrupts-extended = <&intc_irq0 GIC_SPI 0x00 IRQ_TYPE_LEVEL_HIGH>;
+			reg-shift = <3>;
+			reg-io-width = <1>;
+			clock-frequency = <123000000>;
+			fifo-size = <16>;
+			no-loopback-test;
+			status = "disabled";
+		};
+
+		uart1: serial@1f220c00 {
+			compatible = "ns16550a";
+			reg = <0x0 0x1f220c00 0x0 0x100>;
+			interrupts-extended = <&intc_irq0 GIC_SPI 0x27 IRQ_TYPE_LEVEL_HIGH>;
+			reg-shift = <3>;
+			reg-io-width = <1>;
+			clock-frequency = <123000000>;
+			fifo-size = <16>;
+			no-loopback-test;
+			status = "disabled";
+		};
+
+		uart2: serial@1f220d00 {
+			compatible = "ns16550a";
+			reg = <0x0 0x1f220d00 0x0 0x100>;
+			interrupts-extended = <&intc_irq0 GIC_SPI 0x32 IRQ_TYPE_LEVEL_HIGH>;
+			reg-shift = <3>;
+			reg-io-width = <1>;
+			clock-frequency = <192000000>;
+			fifo-size = <16>;
+			no-loopback-test;
+			status = "disabled";
+		};
+
+		emmc: mmc@1f222600 {
+			compatible = "mstar,mso9385-fcie";
+			reg = <0x0 0x1f222600 0x0 0x200>,
+			      <0x0 0x1f201790 0x0 0x4>,
+			      <0x0 0x1f247e00 0x0 0x200>,
+			      <0x0 0x1f203c00 0x0 0x200>;
+			interrupts-extended = <&intc_irq0 GIC_SPI 0x37 IRQ_TYPE_LEVEL_HIGH>;
+			bus-width = <8>;
+			non-removable;
+			no-sd;
+			no-sdio;
+			status = "disabled";
+		};
+
+		emac: ethernet@1f344200 {
+			compatible = "mstar,mso9385-emac";
+			reg = <0x0 0x1f344200 0x0 0x200>,
+			      <0x0 0x1f244200 0x0 0x200>,
+			      <0x0 0x1f006200 0x0 0x600>,
+			      <0x0 0x1f201600 0x0 0x200>,
+			      <0x0 0x1f203c00 0x0 0x200>;
+			interrupts-extended = <&intc_irq1 GIC_SPI 0x11 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		u3phy: phy@1f204000 {
+			compatible = "mstar,mso9385-u3phy";
+			reg = <0x0 0x1f204000 0x0 0x200>,
+			      <0x0 0x1f204200 0x0 0x200>,
+			      <0x0 0x1f280400 0x0 0x200>,
+			      <0x0 0x1f3c4000 0x0 0x3000>,
+			      <0x0 0x1f2e2440 0x0 0x4>;
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		utmi1: phy@1f207500 {
+			compatible = "mstar,mso9385-utmi-phy";
+			reg = <0x0 0x1f207500 0x0 0x100>,
+			      <0x0 0x1f200e00 0x0 0x100>;
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		utmi2: phy@1f207400 {
+			compatible = "mstar,mso9385-utmi-phy";
+			reg = <0x0 0x1f207400 0x0 0x100>,
+			      <0x0 0x1f200f00 0x0 0x100>;
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		ehci1: usb@1f204800 {
+			compatible = "mstar,mso9385-ehci";
+			reg = <0x0 0x1f204800 0x0 0x200>,
+			      <0x0 0x1f207500 0x0 0x100>,
+			      <0x0 0x1f200e00 0x0 0x100>,
+			      <0x0 0x1f226e00 0x0 0x40>;
+			interrupts-extended = <&intc_irq0 GIC_SPI 0x07 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		ehci2: usb@1f201a00 {
+			compatible = "mstar,mso9385-ehci";
+			reg = <0x0 0x1f201a00 0x0 0x200>,
+			      <0x0 0x1f207400 0x0 0x100>,
+			      <0x0 0x1f200f00 0x0 0x100>,
+			      <0x0 0x1f226e40 0x0 0x40>;
+			interrupts-extended = <&intc_irq0 GIC_SPI 0x22 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		ehci3: usb@1f280800 {
+			compatible = "mstar,mso9385-ehci";
+			reg = <0x0 0x1f280800 0x0 0x200>,
+			      <0x0 0x1f207000 0x0 0x100>,
+			      <0x0 0x1f280c00 0x0 0x100>,
+			      <0x0 0x1f226f00 0x0 0x40>;
+			interrupts-extended = <&intc_irq1 GIC_SPI 0x15 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		xhci: usb@1f3c0000 {
+			compatible = "generic-xhci";
+			reg = <0x0 0x1f3c0000 0x0 0x10000>;
+			interrupts-extended = <&intc_irq1 GIC_SPI 0x12 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&u3phy>;
+			phy-names = "usb";
+			status = "disabled";
+		};
+
+		gpu: gpu@1f360000 {
+			compatible = "arm,mali-450";
+			reg = <0x0 0x1f360000 0x0 0x20000>;
+			interrupt-parent = <&intc_irq1>;
+			interrupts = <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "gp", "gpmmu", "pp", "pmu",
+					  "pp0", "ppmmu0", "pp1", "ppmmu1",
+					  "pp2", "ppmmu2";
+			clocks = <&clk_gpu>, <&clk_gpu>;
+			clock-names = "bus", "core";
+			power-domains = <&gpu_pm>;
+			status = "disabled";
+		};
+	};
+};

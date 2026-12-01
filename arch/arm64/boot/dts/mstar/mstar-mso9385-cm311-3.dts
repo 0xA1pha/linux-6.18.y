@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Device Tree for China Mobile CM311-3 (YST / MStar MSO9385 / C2P)
+ */
+
+/dts-v1/;
+
+#include "mstar-mso9385.dtsi"
+
+/ {
+	model = "China Mobile CM311-3 (MStar MSO9385)";
+	compatible = "cmcc,cm311-3", "mstar,mso9385", "arm,c2p";
+
+	aliases {
+		serial0 = &uart0;
+		serial1 = &uart1;
+		serial2 = &uart2;
+		ethernet0 = &emac;
+		mmc0 = &emmc;
+	};
+
+	chosen {
+		stdout-path = "serial0";
+		bootargs = "console=ttyS0,115200n8 earlycon loglevel=8 ip=dhcp rootwait";
+	};
+
+	/*
+	 * Real CM311-3 (2 GiB single-MIU0 DRAM: 0x20000000 .. 0xa0000000):
+	 * - Pool 1 (LX_MEM):  0x20200000 .. 0x5a200000 (928 MiB)
+	 * - Pool 2 (LX_MEM2): 0x60000000 .. 0xa0000000 (1024 MiB)
+	 */
+	memory@20200000 {
+		device_type = "memory";
+		reg = <0x0 0x20200000 0x0 0x3a000000>,
+		      <0x0 0x60000000 0x0 0x40000000>;
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&uart2 {
+	status = "okay";
+};
+
+&emmc {
+	status = "okay";
+};
+
+&emac {
+	status = "okay";
+};
+
+&u3phy {
+	status = "okay";
+};
+
+&utmi1 {
+	status = "okay";
+};
+
+&utmi2 {
+	status = "okay";
+};
+
+&ehci1 {
+	status = "okay";
+};
+
+&ehci2 {
+	status = "okay";
+};
+
+&ehci3 {
+	status = "okay";
+};
+
+&xhci {
+	status = "okay";
+};
+
+&ir {
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
