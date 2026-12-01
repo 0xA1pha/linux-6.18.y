@@ -908,6 +908,13 @@ config GPIO_MSC313
 	  Say Y here to support the main GPIO block on MStar/SigmaStar
 	  ARMv7-based SoCs.
 
+config GPIO_MSO9385
+	tristate "MStar MSO9385 GPIO support"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	help
+	  Say Y here to support the 83-pin PM and non-PM GPIO controller
+	  on MStar MSO9385 (C2P) SoCs.
+
 config GPIO_IDT3243X
 	tristate "IDT 79RC3243X GPIO support"
 	depends on MIKROTIK_RB532 || COMPILE_TEST

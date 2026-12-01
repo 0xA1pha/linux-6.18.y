@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * MStar MSO9385 (C2P) GPIO Controller Driver
+ *
+ * Exposes all 83 PM and non-PM GPIO pads mapped across the RIU space
+ * (0x1f000000..0x1f400000) using MStar's 16-bit RIU byte addressing:
+ *   mmio_offset = ((riu_addr & ~1) << 1) | (riu_addr & 1)
+ */
+
+#include <linux/gpio/driver.h>
+#include <linux/io.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/spinlock.h>
+
+#define MSO9385_NGPIO 83
+
+struct mso9385_gpio_pad {
+	u32 r_oen;
+	u8  m_oen;
+	u32 r_out;
+	u8  m_out;
+	u32 r_in;
+	u8  m_in;
+};
+
+static const struct mso9385_gpio_pad mso9385_gpio_table[MSO9385_NGPIO] = {
+	[ 0] = { 0x000f28, 0x01, 0x000f28, 0x02, 0x000f28, 0x04 },
+	[ 1] = { 0x000f30, 0x01, 0x000f30, 0x02, 0x000f30, 0x04 },
+	[ 2] = { 0x000f32, 0x01, 0x000f32, 0x02, 0x000f32, 0x04 },
+	[ 3] = { 0x000f34, 0x01, 0x000f34, 0x02, 0x000f34, 0x04 },
+	[ 4] = { 0x000f36, 0x01, 0x000f36, 0x02, 0x000f36, 0x04 },
+	[ 5] = { 0x000f00, 0x01, 0x000f00, 0x02, 0x000f00, 0x04 },
+	[ 6] = { 0x000f02, 0x01, 0x000f02, 0x02, 0x000f02, 0x04 },
+	[ 7] = { 0x000f04, 0x01, 0x000f04, 0x02, 0x000f04, 0x04 },
+	[ 8] = { 0x000f06, 0x01, 0x000f06, 0x02, 0x000f06, 0x04 },
+	[ 9] = { 0x000f08, 0x01, 0x000f08, 0x02, 0x000f08, 0x04 },
+	[10] = { 0x000f2c, 0x01, 0x000f2c, 0x02, 0x000f2c, 0x04 },
+	[11] = { 0x001166, 0x08, 0x001166, 0x04, 0x001166, 0x01 },
+	[12] = { 0x000f90, 0x01, 0x000f90, 0x02, 0x000f90, 0x04 },
+	[13] = { 0x000f92, 0x01, 0x000f92, 0x02, 0x000f92, 0x04 },
+	[14] = { 0x10253a, 0x20, 0x10253a, 0x10, 0x10253a, 0x01 },
+	[15] = { 0x10253c, 0x20, 0x10253c, 0x10, 0x10253c, 0x01 },
+	[16] = { 0x10253e, 0x20, 0x10253e, 0x10, 0x10253e, 0x01 },
+	[17] = { 0x102540, 0x20, 0x102540, 0x10, 0x102540, 0x01 },
+	[18] = { 0x102542, 0x20, 0x102542, 0x10, 0x102542, 0x01 },
+	[19] = { 0x102544, 0x20, 0x102544, 0x10, 0x102544, 0x01 },
+	[20] = { 0x102546, 0x20, 0x102546, 0x10, 0x102546, 0x01 },
+	[21] = { 0x102548, 0x20, 0x102548, 0x10, 0x102548, 0x01 },
+	[22] = { 0x10254a, 0x20, 0x10254a, 0x10, 0x10254a, 0x01 },
+	[23] = { 0x10254c, 0x20, 0x10254c, 0x10, 0x10254c, 0x01 },
+	[24] = { 0x10254e, 0x20, 0x10254e, 0x10, 0x10254e, 0x01 },
+	[25] = { 0x102550, 0x20, 0x102550, 0x10, 0x102550, 0x01 },
+	[26] = { 0x102552, 0x20, 0x102552, 0x10, 0x102552, 0x01 },
+	[27] = { 0x102554, 0x20, 0x102554, 0x10, 0x102554, 0x01 },
+	[28] = { 0x001423, 0x01, 0x001424, 0x01, 0x001425, 0x01 },
+	[29] = { 0x001423, 0x02, 0x001424, 0x02, 0x001425, 0x02 },
+	[30] = { 0x001423, 0x04, 0x001424, 0x04, 0x001425, 0x04 },
+	[31] = { 0x001423, 0x08, 0x001424, 0x08, 0x001425, 0x08 },
+	[32] = { 0x001423, 0x10, 0x001424, 0x10, 0x001425, 0x10 },
+	[33] = { 0x001423, 0x20, 0x001424, 0x20, 0x001425, 0x20 },
+	[34] = { 0x102594, 0x20, 0x102594, 0x10, 0x102594, 0x01 },
+	[35] = { 0x102596, 0x20, 0x102596, 0x10, 0x102596, 0x01 },
+	[36] = { 0x102598, 0x20, 0x102598, 0x10, 0x102598, 0x01 },
+	[37] = { 0x10259a, 0x20, 0x10259a, 0x10, 0x10259a, 0x01 },
+	[38] = { 0x10259c, 0x20, 0x10259c, 0x10, 0x10259c, 0x01 },
+	[39] = { 0x10259e, 0x20, 0x10259e, 0x10, 0x10259e, 0x01 },
+	[40] = { 0x1025b0, 0x20, 0x1025b0, 0x10, 0x1025b0, 0x01 },
+	[41] = { 0x1025b2, 0x20, 0x1025b2, 0x10, 0x1025b2, 0x01 },
+	[42] = { 0x1025b4, 0x20, 0x1025b4, 0x10, 0x1025b4, 0x01 },
+	[43] = { 0x1025b6, 0x20, 0x1025b6, 0x10, 0x1025b6, 0x01 },
+	[44] = { 0x1025b8, 0x20, 0x1025b8, 0x10, 0x1025b8, 0x01 },
+	[45] = { 0x102524, 0x20, 0x102524, 0x10, 0x102524, 0x01 },
+	[46] = { 0x102526, 0x20, 0x102526, 0x10, 0x102526, 0x01 },
+	[47] = { 0x102528, 0x20, 0x102528, 0x10, 0x102528, 0x01 },
+	[48] = { 0x10252a, 0x20, 0x10252a, 0x10, 0x10252a, 0x01 },
+	[49] = { 0x102532, 0x20, 0x102532, 0x10, 0x102532, 0x01 },
+	[50] = { 0x10252e, 0x20, 0x10252e, 0x10, 0x10252e, 0x01 },
+	[51] = { 0x102530, 0x20, 0x102530, 0x10, 0x102530, 0x01 },
+	[52] = { 0x10252c, 0x20, 0x10252c, 0x10, 0x10252c, 0x01 },
+	[53] = { 0x10251c, 0x20, 0x10251c, 0x10, 0x10251c, 0x01 },
+	[54] = { 0x10251e, 0x20, 0x10251e, 0x10, 0x10251e, 0x01 },
+	[55] = { 0x102520, 0x20, 0x102520, 0x10, 0x102520, 0x01 },
+	[56] = { 0x102522, 0x20, 0x102522, 0x10, 0x102522, 0x01 },
+	[57] = { 0x1025da, 0x20, 0x1025da, 0x10, 0x1025da, 0x01 },
+	[58] = { 0x1025dc, 0x20, 0x1025dc, 0x10, 0x1025dc, 0x01 },
+	[59] = { 0x102570, 0x20, 0x102570, 0x10, 0x102570, 0x01 },
+	[60] = { 0x102572, 0x20, 0x102572, 0x10, 0x102572, 0x01 },
+	[61] = { 0x102574, 0x20, 0x102574, 0x10, 0x102574, 0x01 },
+	[62] = { 0x102576, 0x20, 0x102576, 0x10, 0x102576, 0x01 },
+	[63] = { 0x102578, 0x20, 0x102578, 0x10, 0x102578, 0x01 },
+	[64] = { 0x10257a, 0x20, 0x10257a, 0x10, 0x10257a, 0x01 },
+	[65] = { 0x10257c, 0x20, 0x10257c, 0x10, 0x10257c, 0x01 },
+	[66] = { 0x10257e, 0x20, 0x10257e, 0x10, 0x10257e, 0x01 },
+	[67] = { 0x102580, 0x20, 0x102580, 0x10, 0x102580, 0x01 },
+	[68] = { 0x102582, 0x20, 0x102582, 0x10, 0x102582, 0x01 },
+	[69] = { 0x102584, 0x20, 0x102584, 0x10, 0x102584, 0x01 },
+	[70] = { 0x102586, 0x20, 0x102586, 0x10, 0x102586, 0x01 },
+	[71] = { 0x102588, 0x20, 0x102588, 0x10, 0x102588, 0x01 },
+	[72] = { 0x10258a, 0x20, 0x10258a, 0x10, 0x10258a, 0x01 },
+	[73] = { 0x10258c, 0x20, 0x10258c, 0x10, 0x10258c, 0x01 },
+	[74] = { 0x10258e, 0x20, 0x10258e, 0x10, 0x10258e, 0x01 },
+	[75] = { 0x102590, 0x20, 0x102590, 0x10, 0x102590, 0x01 },
+	[76] = { 0x102592, 0x20, 0x102592, 0x10, 0x102592, 0x01 },
+	[77] = { 0x103a8a, 0x10, 0x103a8a, 0x04, 0x103ab1, 0x20 },
+	[78] = { 0x103a8a, 0x20, 0x103a8a, 0x08, 0x103ab1, 0x10 },
+	[79] = { 0x103a0a, 0x10, 0x103a0a, 0x04, 0x103a31, 0x20 },
+	[80] = { 0x103a0a, 0x20, 0x103a0a, 0x08, 0x103a31, 0x10 },
+	[81] = { 0x10380a, 0x10, 0x10380a, 0x04, 0x103831, 0x20 },
+	[82] = { 0x10380a, 0x20, 0x10380a, 0x08, 0x103831, 0x10 },
+};
+
+struct mso9385_gpio {
+	void __iomem *riu_base;
+	spinlock_t lock;
+	struct gpio_chip gc;
+};
+
+static inline void __iomem *mso9385_riu_byte(struct mso9385_gpio *mg, u32 riu_addr)
+{
+	u32 off = ((riu_addr & ~1U) << 1) | (riu_addr & 1U);
+
+	return mg->riu_base + off;
+}
+
+static int mso9385_gpio_get_direction(struct gpio_chip *gc, unsigned int offset)
+{
+	struct mso9385_gpio *mg = gpiochip_get_data(gc);
+	const struct mso9385_gpio_pad *pad = &mso9385_gpio_table[offset];
+	u8 val;
+
+	if (!pad->m_oen)
+		return GPIO_LINE_DIRECTION_IN;
+
+	val = readb(mso9385_riu_byte(mg, pad->r_oen));
+	return (val & pad->m_oen) ? GPIO_LINE_DIRECTION_IN : GPIO_LINE_DIRECTION_OUT;
+}
+
+static int mso9385_gpio_direction_input(struct gpio_chip *gc, unsigned int offset)
+{
+	struct mso9385_gpio *mg = gpiochip_get_data(gc);
+	const struct mso9385_gpio_pad *pad = &mso9385_gpio_table[offset];
+	unsigned long flags;
+	void __iomem *reg;
+
+	if (!pad->m_oen)
+		return -EINVAL;
+
+	reg = mso9385_riu_byte(mg, pad->r_oen);
+	spin_lock_irqsave(&mg->lock, flags);
+	writeb(readb(reg) | pad->m_oen, reg);
+	spin_unlock_irqrestore(&mg->lock, flags);
+
+	return 0;
+}
+
+static int mso9385_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
+{
+	struct mso9385_gpio *mg = gpiochip_get_data(gc);
+	const struct mso9385_gpio_pad *pad = &mso9385_gpio_table[offset];
+	unsigned long flags;
+	void __iomem *reg;
+	u8 val;
+
+	if (!pad->m_out)
+		return -EINVAL;
+
+	reg = mso9385_riu_byte(mg, pad->r_out);
+	spin_lock_irqsave(&mg->lock, flags);
+	val = readb(reg);
+	if (value)
+		val |= pad->m_out;
+	else
+		val &= ~pad->m_out;
+	writeb(val, reg);
+	spin_unlock_irqrestore(&mg->lock, flags);
+
+	return 0;
+}
+
+static int mso9385_gpio_direction_output(struct gpio_chip *gc,
+					 unsigned int offset, int value)
+{
+	struct mso9385_gpio *mg = gpiochip_get_data(gc);
+	const struct mso9385_gpio_pad *pad = &mso9385_gpio_table[offset];
+	unsigned long flags;
+	void __iomem *oen_reg, *out_reg;
+	u8 val;
+
+	if (!pad->m_oen || !pad->m_out)
+		return -EINVAL;
+
+	oen_reg = mso9385_riu_byte(mg, pad->r_oen);
+	out_reg = mso9385_riu_byte(mg, pad->r_out);
+
+	spin_lock_irqsave(&mg->lock, flags);
+	val = readb(out_reg);
+	if (value)
+		val |= pad->m_out;
+	else
+		val &= ~pad->m_out;
+	writeb(val, out_reg);
+
+	writeb(readb(oen_reg) & ~pad->m_oen, oen_reg);
+	spin_unlock_irqrestore(&mg->lock, flags);
+
+	return 0;
+}
+
+static int mso9385_gpio_get(struct gpio_chip *gc, unsigned int offset)
+{
+	struct mso9385_gpio *mg = gpiochip_get_data(gc);
+	const struct mso9385_gpio_pad *pad = &mso9385_gpio_table[offset];
+
+	if (!pad->m_in)
+		return 0;
+
+	return !!(readb(mso9385_riu_byte(mg, pad->r_in)) & pad->m_in);
+}
+
+static int mso9385_gpio_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct mso9385_gpio *mg;
+	struct resource *res;
+	int ret;
+
+	mg = devm_kzalloc(dev, sizeof(*mg), GFP_KERNEL);
+	if (!mg)
+		return -ENOMEM;
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res)
+		return -EINVAL;
+
+	/* Non-exclusive mapping across shared RIU register banks */
+	mg->riu_base = devm_ioremap(dev, res->start, resource_size(res));
+	if (!mg->riu_base)
+		return -ENOMEM;
+
+	spin_lock_init(&mg->lock);
+
+	mg->gc.label = dev_name(dev);
+	mg->gc.parent = dev;
+	mg->gc.owner = THIS_MODULE;
+	mg->gc.base = -1;
+	mg->gc.ngpio = MSO9385_NGPIO;
+	mg->gc.get_direction = mso9385_gpio_get_direction;
+	mg->gc.direction_input = mso9385_gpio_direction_input;
+	mg->gc.direction_output = mso9385_gpio_direction_output;
+	mg->gc.get = mso9385_gpio_get;
+	mg->gc.set = mso9385_gpio_set;
+
+	ret = devm_gpiochip_add_data(dev, &mg->gc, mg);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "MStar MSO9385 GPIO controller registered (%u pins)\n",
+		 mg->gc.ngpio);
+	return 0;
+}
+
+static const struct of_device_id mso9385_gpio_of_match[] = {
+	{ .compatible = "mstar,mso9385-gpio" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, mso9385_gpio_of_match);
+
+static struct platform_driver mso9385_gpio_driver = {
+	.probe = mso9385_gpio_probe,
+	.driver = {
+		.name = "mso9385-gpio",
+		.of_match_table = mso9385_gpio_of_match,
+	},
+};
+
+static int __init mso9385_gpio_init(void)
+{
+	return platform_driver_register(&mso9385_gpio_driver);
+}
+arch_initcall(mso9385_gpio_init);
+
+MODULE_DESCRIPTION("MStar MSO9385 GPIO Controller Driver");
+MODULE_LICENSE("GPL");
