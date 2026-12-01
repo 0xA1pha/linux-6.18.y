@@ -290,3 +290,11 @@ config ARM_PXA2xx_CPUFREQ
 	  This add the CPUFreq driver support for Intel PXA2xx SOCs.
 
 	  If in doubt, say N.
+
+config ARM_MSO9385_CPUFREQ
+	tristate "MStar MSO9385 CPUFreq driver"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	depends on OF
+	help
+	  This adds CPUFreq and AVS/DVFS support for MStar MSO9385 (C2P)
+	  SoCs using the ARMPLL glitch-free LPF ramp.
