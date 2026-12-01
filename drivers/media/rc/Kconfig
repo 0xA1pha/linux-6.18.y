@@ -305,6 +305,17 @@ config IR_MTK
 	   To compile this driver as a module, choose M here: the
 	   module will be called mtk-cir.
 
+config IR_MSTAR
+	tristate "MStar MSO9385 PM IR remote receiver"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	depends on OF
+	help
+	   Say Y if you want to use the PM IR remote receiver available
+	   on MStar / MediaTek MSO9385 (C2P) set-top-box SoCs.
+
+	   To compile this driver as a module, choose M here: the
+	   module will be called mstar-ir.
+
 config IR_NUVOTON
 	tristate "Nuvoton w836x7hg Consumer Infrared Transceiver"
 	depends on PNP || COMPILE_TEST
