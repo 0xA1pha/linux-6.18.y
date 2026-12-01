@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "MStar / MediaTek STB SoC drivers"
+	depends on ARCH_MSTAR || COMPILE_TEST
+
+config MSTAR_MSO9385_SOCINFO
+	bool "MStar MSO9385 SoC identification driver"
+	default ARCH_MSTAR
+	select SOC_BUS
+	help
+	  Expose MStar MSO9385 (C2P) SoC identification and chip revision
+	  via /sys/devices/soc0/.
+
+config MSTAR_MSO9385_GPU_PM
+	bool "MStar MSO9385 Mali-450 GPU clock and power domain"
+	default ARCH_MSTAR
+	select PM_GENERIC_DOMAINS
+	help
+	  Enable G3D PLL, clock ungate, MIU client unmask, and power domain
+	  control for the Mali-450 MP3 GPU on MStar MSO9385 (C2P) SoCs so
+	  that the mainline Lima DRM driver can drive the GPU.
+
+endmenu
