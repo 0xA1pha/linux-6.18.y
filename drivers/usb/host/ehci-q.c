@@ -997,6 +997,7 @@ static void qh_link_async (struct ehci_hcd *ehci, struct ehci_qh *qh)
 
 	head->qh_next.qh = qh;
 	head->hw->hw_next = dma;
+	ehci_mstar_flush(ehci);
 
 	qh->qh_state = QH_STATE_LINKED;
 	qh->xacterrs = 0;
@@ -1086,6 +1087,7 @@ static struct ehci_qh *qh_append_tds (
 			/* let the hc process these next qtds */
 			wmb ();
 			dummy->hw_token = token;
+			ehci_mstar_flush(ehci);
 
 			urb->hcpriv = qh;
 		}

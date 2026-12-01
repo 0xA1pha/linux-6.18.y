@@ -57,6 +57,7 @@
 #include <linux/slab.h>
 #include <linux/string_choices.h>
 #include <linux/dma-mapping.h>
+#include <soc/mstar/miu.h>
 #include "xhci.h"
 #include "xhci-trace.h"
 
@@ -427,6 +428,7 @@ void xhci_ring_cmd_db(struct xhci_hcd *xhci)
 
 	trace_xhci_ring_host_doorbell(0, DB_VALUE_HOST);
 
+	mstar_flush_miu_pipe();
 	writel(DB_VALUE_HOST, &xhci->dba->doorbell[0]);
 	/* Flush PCI posted writes */
 	readl(&xhci->dba->doorbell[0]);
@@ -566,6 +568,7 @@ void xhci_ring_ep_doorbell(struct xhci_hcd *xhci,
 
 	trace_xhci_ring_ep_doorbell(slot_id, DB_VALUE(ep_index, stream_id));
 
+	mstar_flush_miu_pipe();
 	writel(DB_VALUE(ep_index, stream_id), db_addr);
 	/* flush the write */
 	readl(db_addr);

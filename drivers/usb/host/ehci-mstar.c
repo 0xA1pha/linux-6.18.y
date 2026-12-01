@@ -2,9 +2,10 @@
 /*
  * MStar MSO9385 (C2P) USB 2.0 EHCI Host Controller Driver
  *
- * Initializes the on-chip UTMI PHY, USBC wrapper (including MIU0 -0x20000000
- * hardware address subtraction), battery-charger disconnect, and UHC host
- * block, then attaches the mainline EHCI core using 16-bit RIU stride MMIO.
+ * Initializes the on-chip UTMI PHY, USBC wrapper (MIU0/MIU1 boundary windows),
+ * battery-charger disconnect, and UHC host block, then attaches the mainline
+ * EHCI core using 16-bit RIU stride MMIO. MIU0 bus-address translation
+ * (dma_addr = phys - 0x20000000) is provided via the parent bus dma-ranges.
  */
 
 #include <linux/delay.h>
@@ -38,7 +39,7 @@ static void mstar_ehci_hw_init(struct device *dev, void __iomem *uhc,
 	}
 	writeb(readb(utmi + 0x01) & ~0x40, utmi + 0x01);
 
-	/* Configure USBC MIU windows and enable MIU0 (-0x20000000) subtraction */
+	/* Configure USBC MIU0/MIU1 address windows */
 	writeb(0x70, usbc + 0x28);
 	writeb(0xef, usbc + 0x2c);
 	writeb(0xef, usbc + 0x2d);
@@ -123,7 +124,7 @@ static int ehci_mstar_drv_probe(struct platform_device *pdev)
 	if (irq < 0)
 		return irq;
 
-	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
 

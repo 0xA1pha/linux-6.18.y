@@ -569,6 +569,7 @@ static void qh_link_periodic(struct ehci_hcd *ehci, struct ehci_qh *qh)
 			*hw_p = QH_NEXT(ehci, qh->qh_dma);
 		}
 	}
+	ehci_mstar_flush(ehci);
 	qh->qh_state = QH_STATE_LINKED;
 	qh->xacterrs = 0;
 	qh->unlink_reason = 0;

@@ -664,24 +664,64 @@ struct ehci_tt {
  */
 
 #ifdef CONFIG_USB_EHCI_MSTAR
-static inline unsigned int mstar_ehci_readl(const void __iomem *regs)
+static inline void __iomem *mstar_ehci_riu_addr(const void __iomem *regs)
 {
 	unsigned long addr = (unsigned long)regs;
-	void __iomem *riu = (void __iomem *)((addr & ~0xffUL) + ((addr & 0xffUL) << 1));
+
+	return (void __iomem *)((addr & ~0xffUL) + ((addr & 0xffUL) << 1));
+}
+
+static inline unsigned int mstar_ehci_readl_raw(const void __iomem *regs)
+{
+	void __iomem *riu = mstar_ehci_riu_addr(regs);
 
 	return (readl(riu) & 0xffffU) | ((readl(riu + 4) & 0xffffU) << 16);
 }
 
-static inline void mstar_ehci_writel(unsigned int val, void __iomem *regs)
+static inline void __iomem *mstar_ehci_xlate(const struct ehci_hcd *ehci,
+					     const void __iomem *regs)
 {
-	unsigned long addr = (unsigned long)regs;
-	void __iomem *riu = (void __iomem *)((addr & ~0xffUL) + ((addr & 0xffUL) << 1));
+	unsigned long base = (unsigned long)ehci->caps;
+	unsigned long off = (unsigned long)regs - base;
+
+	/*
+	 * MStar UHC omits the 9-word (0x24 byte) reserved gap between
+	 * async_next (regs+0x18) and configured_flag (regs+0x40), so
+	 * configured_flag sits at cap+0x2c (RIU16 +0x58) and port_status[0]
+	 * sits at cap+0x30 (RIU16 +0x60).
+	 */
+	if (off >= 0x50 && off < 0x80)
+		off -= 0x24;
+
+	return (void __iomem *)(base + (off << 1));
+}
+
+static inline unsigned int mstar_ehci_readl(const struct ehci_hcd *ehci,
+					    const void __iomem *regs)
+{
+	void __iomem *riu = mstar_ehci_xlate(ehci, regs);
+
+	return (readl(riu) & 0xffffU) | ((readl(riu + 4) & 0xffffU) << 16);
+}
+
+static inline void mstar_ehci_writel(const struct ehci_hcd *ehci,
+				     unsigned int val, void __iomem *regs)
+{
+	void __iomem *riu = mstar_ehci_xlate(ehci, regs);
 
 	mstar_flush_miu_pipe();
 	writel(val & 0xffffU, riu);
 	writel(val >> 16, riu + 4);
 }
 #endif
+
+static inline void ehci_mstar_flush(const struct ehci_hcd *ehci)
+{
+#ifdef CONFIG_USB_EHCI_MSTAR
+	if (ehci->mstar_riu16)
+		mstar_flush_miu_pipe();
+#endif
+}
 
 #define	ehci_is_TDI(e)			(ehci_to_hcd(e)->has_tt)
 
@@ -691,7 +731,7 @@ ehci_port_speed(struct ehci_hcd *ehci, unsigned int portsc)
 {
 #ifdef CONFIG_USB_EHCI_MSTAR
 	if (ehci->mstar_riu16) {
-		unsigned int spd = (mstar_ehci_readl((void __iomem *)ehci->regs + 0x30) >> 9) & 3;
+		unsigned int spd = (mstar_ehci_readl_raw((void __iomem *)ehci->regs + 0x30) >> 9) & 3;
 
 		if (spd == 0)
 			return 0;
@@ -795,7 +835,7 @@ static inline unsigned int ehci_readl(const struct ehci_hcd *ehci,
 {
 #ifdef CONFIG_USB_EHCI_MSTAR
 	if (ehci->mstar_riu16)
-		return mstar_ehci_readl(regs);
+		return mstar_ehci_readl(ehci, regs);
 #endif
 #ifdef CONFIG_USB_EHCI_BIG_ENDIAN_MMIO
 	return ehci_big_endian_mmio(ehci) ?
@@ -823,7 +863,7 @@ static inline void ehci_writel(const struct ehci_hcd *ehci,
 {
 #ifdef CONFIG_USB_EHCI_MSTAR
 	if (ehci->mstar_riu16) {
-		mstar_ehci_writel(val, regs);
+		mstar_ehci_writel(ehci, val, regs);
 		return;
 	}
 #endif
