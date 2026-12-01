@@ -58,6 +58,9 @@ static int (*const check_part[])(struct parsed_partitions *) = {
 #ifdef CONFIG_MSDOS_PARTITION
 	msdos_partition,
 #endif
+#ifdef CONFIG_MSTAR_EMMC_PARTITION
+	mstar_emmc_partition,
+#endif
 #ifdef CONFIG_OSF_PARTITION
 	osf_partition,
 #endif

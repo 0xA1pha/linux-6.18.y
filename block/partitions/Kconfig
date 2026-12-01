@@ -279,4 +279,12 @@ config OF_PARTITION
 	  The format for the device tree node is just like MTD fixed-partition
 	  schema.
 
+config MSTAR_EMMC_PARTITION
+	bool "MStar eMMC partition table support" if PARTITION_ADVANCED
+	default y if ARCH_MSTAR
+	help
+	  Say Y here to recognize the proprietary eMMC partition table written
+	  by MStar MBoot (0x1630 header at LBA 0 and 0x5840 partition entries
+	  starting at LBA 1).
+
 endmenu
