@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config PHY_MSTAR_MSO9385_USB
+	tristate "MStar MSO9385 USB UTMI and xHCI PHY driver"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	depends on OF
+	select GENERIC_PHY
+	help
+	  Enable this to support the USB 2.0 UTMI and USB 3.0 xHCI PHYs on
+	  MStar / MediaTek MSO9385 (C2P) set-top-box SoCs.

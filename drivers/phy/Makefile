@@ -27,6 +27,7 @@ obj-y					+= allwinner/	\
 					   microchip/	\
 					   motorola/	\
 					   mscc/	\
+					   mstar/	\
 					   nuvoton/	\
 					   qualcomm/	\
 					   ralink/	\
