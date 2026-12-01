@@ -1141,3 +1141,14 @@ config MMC_LITEX
 	  module will be called litex_mmc.
 
 	  If unsure, say N.
+
+config MMC_MSTAR_FCIE
+	tristate "MStar MSO9385 FCIE5 eMMC Host Controller support"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	depends on OF
+	help
+	  This selects support for the FCIE5 eMMC Host Controller found in
+	  MStar / MediaTek MSO9385 (C2P) set-top-box SoCs.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called mstar-fcie.
