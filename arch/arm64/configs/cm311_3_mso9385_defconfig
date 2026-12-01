@@ -28,6 +28,8 @@ CONFIG_BLOCK=y
 CONFIG_ARCH_MSTAR=y
 CONFIG_ARM64_VA_BITS_48=y
 CONFIG_NR_CPUS=4
+CONFIG_CMDLINE="console=ttyS0,115200n8 earlycon root=/dev/mmcblk0p5 rootfstype=ext4 rw rootwait"
+CONFIG_CMDLINE_FORCE=y
 # CONFIG_EFI is not set
 # CONFIG_SUSPEND is not set
 # CONFIG_CPU_IDLE is not set
