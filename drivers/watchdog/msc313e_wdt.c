@@ -8,6 +8,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -101,6 +102,20 @@ static int msc313e_wdt_settimeout(struct watchdog_device *wdev, unsigned int new
 	return 0;
 }
 
+static int msc313e_wdt_restart(struct watchdog_device *wdev,
+			       unsigned long action, void *data)
+{
+	struct msc313e_wdt_priv *priv = watchdog_get_drvdata(wdev);
+
+	while (1) {
+		writew(0, priv->base + REG_WDT_MAX_PRD_H);
+		writew(1, priv->base + REG_WDT_MAX_PRD_L);
+		mdelay(100);
+	}
+
+	return 0;
+}
+
 static const struct watchdog_info msc313e_wdt_ident = {
 	.identity = "MSC313e watchdog",
 	.options = WDIOF_MAGICCLOSE | WDIOF_KEEPALIVEPING | WDIOF_SETTIMEOUT,
@@ -112,10 +127,12 @@ static const struct watchdog_ops msc313e_wdt_ops = {
 	.stop = msc313e_wdt_stop,
 	.ping = msc313e_wdt_ping,
 	.set_timeout = msc313e_wdt_settimeout,
+	.restart = msc313e_wdt_restart,
 };
 
 static const struct of_device_id msc313e_wdt_of_match[] = {
 	{ .compatible = "mstar,msc313e-wdt", },
+	{ .compatible = "mstar,mso9385-wdt", },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, msc313e_wdt_of_match);
@@ -152,6 +169,7 @@ static int msc313e_wdt_probe(struct platform_device *pdev)
 	priv->wdev.timeout = MSC313E_WDT_DEFAULT_TIMEOUT;
 
 	watchdog_set_drvdata(&priv->wdev, priv);
+	watchdog_set_restart_priority(&priv->wdev, 128);
 	platform_set_drvdata(pdev, priv);
 
 	watchdog_init_timeout(&priv->wdev, timeout, dev);
