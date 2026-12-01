@@ -517,4 +517,12 @@ config LOONGSON2_THERMAL
 	  is higher than the high temperature threshold or lower than the low
 	  temperature threshold, the interrupt will occur.
 
+config MSTAR_MSO9385_THERMAL
+	tristate "MStar MSO9385 on-chip thermal sensor"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	depends on OF
+	help
+	  Support for the PM SAR ADC based on-chip temperature sensor on
+	  MStar MSO9385 (C2P) SoCs.
+
 endif
