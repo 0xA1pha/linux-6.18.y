@@ -125,3 +125,51 @@ const struct cpu_operations smp_spin_table_ops = {
 	.cpu_prepare	= smp_spin_table_cpu_prepare,
 	.cpu_boot	= smp_spin_table_cpu_boot,
 };
+
+#ifdef CONFIG_ARCH_MSTAR
+#define MSTAR_RIU_BASE		0x1f000000ULL
+#define MSTAR_SMP_WAKE_MAGIC	0xbabe
+
+static int mstar_smp_spin_table_cpu_prepare(unsigned int cpu)
+{
+	phys_addr_t pa_holding_pen = __pa_symbol(secondary_holding_pen);
+	phys_addr_t mbox_phys;
+	void __iomem *mbox;
+
+	if (!cpu_release_addr[cpu])
+		return -ENODEV;
+
+	/*
+	 * MStar DTs encode cpu-release-addr as a 16-bit RIU bank offset
+	 * (e.g. 0x100510 -> RIU base + (offset << 1) = 0x1f200a20).
+	 * Also accept a full physical address directly if provided.
+	 */
+	if (cpu_release_addr[cpu] < MSTAR_RIU_BASE)
+		mbox_phys = MSTAR_RIU_BASE + (cpu_release_addr[cpu] << 1);
+	else
+		mbox_phys = cpu_release_addr[cpu];
+
+	mbox = ioremap(mbox_phys, 0x10);
+	if (!mbox)
+		return -ENOMEM;
+
+	writel(lower_32_bits(pa_holding_pen) & 0xffff, mbox + 0x0);
+	writel((lower_32_bits(pa_holding_pen) >> 16) & 0xffff, mbox + 0x4);
+	writel(MSTAR_SMP_WAKE_MAGIC, mbox + 0x8);
+
+	/* Ensure the RIU mailbox writes complete before signaling secondaries. */
+	dsb(sy);
+	sev();
+
+	iounmap(mbox);
+
+	return 0;
+}
+
+const struct cpu_operations mstar_smp_spin_table_ops = {
+	.name		= "mstar-spin-table",
+	.cpu_init	= smp_spin_table_cpu_init,
+	.cpu_prepare	= mstar_smp_spin_table_cpu_prepare,
+	.cpu_boot	= smp_spin_table_cpu_boot,
+};
+#endif

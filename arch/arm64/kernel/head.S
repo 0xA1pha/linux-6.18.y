@@ -168,6 +168,33 @@ SYM_CODE_END(record_mmu_state)
  * Preserve the arguments passed by the bootloader in x0 .. x3
  */
 SYM_CODE_START_LOCAL(preserve_boot_args)
+#ifdef CONFIG_ARCH_MSTAR
+	/*
+	 * MStar C2P MBoot enters AArch64 via warm reset ("set 64 bit mode")
+	 * without passing the FDT pointer in x0. If x0 is not a valid 8-byte
+	 * aligned DRAM pointer to an FDT header (0xd00dfeed BE), fall back to
+	 * MBoot's fixed DTB load address at 0x23000000.
+	 */
+	tst	x0, #7
+	b.ne	.Lmstar_fdt_fallback
+	mov	x9, #0x20000000
+	cmp	x0, x9
+	b.lo	.Lmstar_fdt_fallback
+	mov	x9, #0xe0000000
+	cmp	x0, x9
+	b.hs	.Lmstar_fdt_fallback
+	ldr	w9, [x0]
+	movz	w10, #0x0dd0
+	movk	w10, #0xedfe, lsl #16
+	cmp	w9, w10
+	b.eq	.Lmstar_fdt_ok
+.Lmstar_fdt_fallback:
+	mov	x0, #0x23000000
+	mov	x1, xzr
+	mov	x2, xzr
+	mov	x3, xzr
+.Lmstar_fdt_ok:
+#endif
 	mov	x21, x0				// x21=FDT
 
 	adr_l	x0, boot_args			// record the contents of
@@ -325,7 +352,17 @@ SYM_INNER_LABEL(init_el2, SYM_L_LOCAL)
 	mov	x0, #INIT_PSTATE_EL1
 	msr	spsr_el2, x0
 
+#ifdef CONFIG_ARCH_MSTAR
+	/*
+	 * MStar C2P MBoot drops from EL3 to EL2 with SCR_EL3.HCE == 0,
+	 * making HVC instructions from EL1 UNDEFINED. Report BOOT_CPU_MODE_EL1
+	 * after transitioning to EL1 so finalise_el2() and hyp-stub callers
+	 * never issue HVC.
+	 */
+	mov	w0, #BOOT_CPU_MODE_EL1
+#else
 	mov	w0, #BOOT_CPU_MODE_EL2
+#endif
 	orr	x0, x0, x2
 	eret
 SYM_FUNC_END(init_kernel_el)
