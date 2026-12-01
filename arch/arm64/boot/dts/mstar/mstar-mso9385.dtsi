@@ -3,7 +3,9 @@
  * Device Tree Include for MStar / MediaTek MSO9385 (C2P / pineapple) SoC
  */
 
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	interrupt-parent = <&gic>;
@@ -20,6 +22,7 @@
 			reg = <0x0 0x0>;
 			enable-method = "mstar-spin-table";
 			cpu-release-addr = <0x0 0x100510>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -70,10 +73,60 @@
 		clock-frequency = <12000000>;
 	};
 
-	clk_gpu: clock-gpu {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <600000000>;
+	gpu_opp_table: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		opp-400000000 {
+			opp-hz = /bits/ 64 <400000000>;
+			opp-microvolt = <1030000>;
+		};
+
+		opp-600000000 {
+			opp-hz = /bits/ 64 <600000000>;
+			opp-microvolt = <1030000>;
+		};
+	};
+
+	thermal-zones {
+		cpu-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <2000>;
+			thermal-sensors = <&thermal>;
+
+			trips {
+				cpu_alert0: trip-alert0 {
+					temperature = <85000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				cpu_hot: trip-hot {
+					temperature = <95000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+
+				cpu_crit: trip-crit {
+					temperature = <110000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_alert0>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map1 {
+					trip = <&cpu_hot>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 
 	soc {
@@ -130,6 +183,21 @@
 			mstar,irqs-map-range = <192 223>;
 		};
 
+		gpio: gpio@1f000000 {
+			compatible = "mstar,mso9385-gpio";
+			reg = <0x0 0x1f000000 0x0 0x400000>;
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		thermal: thermal@1f002800 {
+			compatible = "mstar,mso9385-thermal";
+			reg = <0x0 0x1f002800 0x0 0x200>,
+			      <0x0 0x1f001c64 0x0 0x8>,
+			      <0x0 0x1f2e2aa0 0x0 0x4>;
+			#thermal-sensor-cells = <0>;
+		};
+
 		socinfo: socinfo@1f003c00 {
 			compatible = "mstar,mso9385-socinfo";
 			reg = <0x0 0x1f003c00 0x0 0x200>,
@@ -156,6 +224,15 @@
 			compatible = "mstar,mso9385-gpu-pm";
 			reg = <0x0 0x1f200000 0x0 0x100000>;
 			#power-domain-cells = <0>;
+			#clock-cells = <0>;
+		};
+
+		cpufreq: cpufreq@1f221400 {
+			compatible = "mstar,mso9385-cpufreq";
+			reg = <0x0 0x1f221400 0x0 0x200>,
+			      <0x0 0x1f203bf0 0x0 0x4>,
+			      <0x0 0x1f200a00 0x0 0x20>,
+			      <0x0 0x1f0040a0 0x0 0x20>;
 		};
 
 		uart0: serial@1f201300 {
@@ -246,43 +323,56 @@
 			status = "disabled";
 		};
 
-		ehci1: usb@1f204800 {
-			compatible = "mstar,mso9385-ehci";
-			reg = <0x0 0x1f204800 0x0 0x200>,
-			      <0x0 0x1f207500 0x0 0x100>,
-			      <0x0 0x1f200e00 0x0 0x100>,
-			      <0x0 0x1f226e00 0x0 0x40>;
-			interrupts-extended = <&intc_irq0 GIC_SPI 0x07 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
-		};
+		usb-bus {
+			compatible = "simple-bus";
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			/*
+			 * MStar UHC (EHCI) and xHCI DMA engines address MIU0
+			 * starting at 0x00000000 while CPU DRAM starts at
+			 * 0x20000000 (dma_addr = phys_addr - 0x20000000).
+			 */
+			dma-ranges = <0x0 0x00000000  0x0 0x20000000  0x0 0x80000000>;
 
-		ehci2: usb@1f201a00 {
-			compatible = "mstar,mso9385-ehci";
-			reg = <0x0 0x1f201a00 0x0 0x200>,
-			      <0x0 0x1f207400 0x0 0x100>,
-			      <0x0 0x1f200f00 0x0 0x100>,
-			      <0x0 0x1f226e40 0x0 0x40>;
-			interrupts-extended = <&intc_irq0 GIC_SPI 0x22 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
-		};
+			ehci1: usb@1f204800 {
+				compatible = "mstar,mso9385-ehci";
+				reg = <0x0 0x1f204800 0x0 0x200>,
+				      <0x0 0x1f207500 0x0 0x100>,
+				      <0x0 0x1f200e00 0x0 0x100>,
+				      <0x0 0x1f226e00 0x0 0x40>;
+				interrupts-extended = <&intc_irq0 GIC_SPI 0x07 IRQ_TYPE_LEVEL_HIGH>;
+				status = "disabled";
+			};
 
-		ehci3: usb@1f280800 {
-			compatible = "mstar,mso9385-ehci";
-			reg = <0x0 0x1f280800 0x0 0x200>,
-			      <0x0 0x1f207000 0x0 0x100>,
-			      <0x0 0x1f280c00 0x0 0x100>,
-			      <0x0 0x1f226f00 0x0 0x40>;
-			interrupts-extended = <&intc_irq1 GIC_SPI 0x15 IRQ_TYPE_LEVEL_HIGH>;
-			status = "disabled";
-		};
+			ehci2: usb@1f201a00 {
+				compatible = "mstar,mso9385-ehci";
+				reg = <0x0 0x1f201a00 0x0 0x200>,
+				      <0x0 0x1f207400 0x0 0x100>,
+				      <0x0 0x1f200f00 0x0 0x100>,
+				      <0x0 0x1f226e40 0x0 0x40>;
+				interrupts-extended = <&intc_irq0 GIC_SPI 0x22 IRQ_TYPE_LEVEL_HIGH>;
+				status = "disabled";
+			};
 
-		xhci: usb@1f3c0000 {
-			compatible = "generic-xhci";
-			reg = <0x0 0x1f3c0000 0x0 0x10000>;
-			interrupts-extended = <&intc_irq1 GIC_SPI 0x12 IRQ_TYPE_LEVEL_HIGH>;
-			phys = <&u3phy>;
-			phy-names = "usb";
-			status = "disabled";
+			ehci3: usb@1f280800 {
+				compatible = "mstar,mso9385-ehci";
+				reg = <0x0 0x1f280800 0x0 0x200>,
+				      <0x0 0x1f207000 0x0 0x100>,
+				      <0x0 0x1f280c00 0x0 0x100>,
+				      <0x0 0x1f226f00 0x0 0x40>;
+				interrupts-extended = <&intc_irq1 GIC_SPI 0x15 IRQ_TYPE_LEVEL_HIGH>;
+				status = "disabled";
+			};
+
+			xhci: usb@1f3c0000 {
+				compatible = "generic-xhci";
+				reg = <0x0 0x1f3c0000 0x0 0x10000>;
+				interrupts-extended = <&intc_irq1 GIC_SPI 0x12 IRQ_TYPE_LEVEL_HIGH>;
+				phys = <&u3phy>;
+				phy-names = "usb";
+				status = "disabled";
+			};
 		};
 
 		gpu: gpu@1f360000 {
@@ -302,9 +392,11 @@
 			interrupt-names = "gp", "gpmmu", "pp", "pmu",
 					  "pp0", "ppmmu0", "pp1", "ppmmu1",
 					  "pp2", "ppmmu2";
-			clocks = <&clk_gpu>, <&clk_gpu>;
+			clocks = <&gpu_pm>, <&gpu_pm>;
 			clock-names = "bus", "core";
+			operating-points-v2 = <&gpu_opp_table>;
 			power-domains = <&gpu_pm>;
+			#cooling-cells = <2>;
 			status = "disabled";
 		};
 	};
