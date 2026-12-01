@@ -342,6 +342,16 @@ config USB_EHCI_HCD_PLATFORM
 
 	  If unsure, say N.
 
+config USB_EHCI_MSTAR
+	tristate "MStar MSO9385 on-chip EHCI USB controller"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	depends on USB_EHCI_HCD && OF
+	select USB_EHCI_ROOT_HUB_TT
+	select USB_EHCI_TT_NEWSCHED
+	help
+	  Enable support for the on-chip 16-bit RIU stride USB 2.0 EHCI
+	  host controllers (UHC/UTMI/USBC) on MStar MSO9385 (C2P) SoCs.
+
 config USB_OCTEON_EHCI
 	bool "Octeon on-chip EHCI support (DEPRECATED)"
 	depends on CAVIUM_OCTEON_SOC

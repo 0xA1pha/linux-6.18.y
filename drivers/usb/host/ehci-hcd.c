@@ -170,6 +170,9 @@ static int tdi_in_host_mode (struct ehci_hcd *ehci)
 {
 	u32		tmp;
 
+	if (ehci->mstar_riu16)
+		return 1;
+
 	tmp = ehci_readl(ehci, &ehci->regs->usbmode);
 	return (tmp & 3) == USBMODE_CM_HC;
 }
@@ -212,6 +215,14 @@ static int ehci_halt (struct ehci_hcd *ehci)
 static void tdi_reset (struct ehci_hcd *ehci)
 {
 	u32		tmp;
+
+	if (ehci->mstar_riu16) {
+		__u32 __iomem *misc = (__u32 __iomem *)((void __iomem *)ehci->regs + 0x24);
+
+		tmp = ehci_readl(ehci, misc);
+		ehci_writel(ehci, tmp | 0x80, misc);
+		return;
+	}
 
 	tmp = ehci_readl(ehci, &ehci->regs->usbmode);
 	tmp |= USBMODE_CM_HC;

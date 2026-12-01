@@ -6,6 +6,10 @@
 #ifndef __LINUX_EHCI_HCD_H
 #define __LINUX_EHCI_HCD_H
 
+#ifdef CONFIG_USB_EHCI_MSTAR
+#include <soc/mstar/miu.h>
+#endif
+
 /* definitions used for the EHCI driver */
 
 /*
@@ -222,6 +226,7 @@ struct ehci_hcd {			/* one per controller */
 	unsigned		spurious_oc:1;
 	unsigned		is_aspeed:1;
 	unsigned		zx_wakeup_clear_needed:1;
+	unsigned		mstar_riu16:1; /* MStar 16-bit RIU stride MMIO */
 
 	/* required for usb32 quirk */
 	#define OHCI_CTRL_HCFS          (3 << 6)
@@ -658,12 +663,43 @@ struct ehci_tt {
  * needed (mostly in root hub code).
  */
 
+#ifdef CONFIG_USB_EHCI_MSTAR
+static inline unsigned int mstar_ehci_readl(const void __iomem *regs)
+{
+	unsigned long addr = (unsigned long)regs;
+	void __iomem *riu = (void __iomem *)((addr & ~0xffUL) + ((addr & 0xffUL) << 1));
+
+	return (readl(riu) & 0xffffU) | ((readl(riu + 4) & 0xffffU) << 16);
+}
+
+static inline void mstar_ehci_writel(unsigned int val, void __iomem *regs)
+{
+	unsigned long addr = (unsigned long)regs;
+	void __iomem *riu = (void __iomem *)((addr & ~0xffUL) + ((addr & 0xffUL) << 1));
+
+	mstar_flush_miu_pipe();
+	writel(val & 0xffffU, riu);
+	writel(val >> 16, riu + 4);
+}
+#endif
+
 #define	ehci_is_TDI(e)			(ehci_to_hcd(e)->has_tt)
 
 /* Returns the speed of a device attached to a port on the root hub. */
 static inline unsigned int
 ehci_port_speed(struct ehci_hcd *ehci, unsigned int portsc)
 {
+#ifdef CONFIG_USB_EHCI_MSTAR
+	if (ehci->mstar_riu16) {
+		unsigned int spd = (mstar_ehci_readl((void __iomem *)ehci->regs + 0x30) >> 9) & 3;
+
+		if (spd == 0)
+			return 0;
+		if (spd == 1)
+			return USB_PORT_STAT_LOW_SPEED;
+		return USB_PORT_STAT_HIGH_SPEED;
+	}
+#endif
 	if (ehci_is_TDI(ehci)) {
 		switch ((portsc >> (ehci->has_hostpc ? 25 : 26)) & 3) {
 		case 0:
@@ -757,6 +793,10 @@ ehci_port_speed(struct ehci_hcd *ehci, unsigned int portsc)
 static inline unsigned int ehci_readl(const struct ehci_hcd *ehci,
 		__u32 __iomem *regs)
 {
+#ifdef CONFIG_USB_EHCI_MSTAR
+	if (ehci->mstar_riu16)
+		return mstar_ehci_readl(regs);
+#endif
 #ifdef CONFIG_USB_EHCI_BIG_ENDIAN_MMIO
 	return ehci_big_endian_mmio(ehci) ?
 		readl_be(regs) :
@@ -781,6 +821,12 @@ static inline void imx28_ehci_writel(const unsigned int val,
 static inline void ehci_writel(const struct ehci_hcd *ehci,
 		const unsigned int val, __u32 __iomem *regs)
 {
+#ifdef CONFIG_USB_EHCI_MSTAR
+	if (ehci->mstar_riu16) {
+		mstar_ehci_writel(val, regs);
+		return;
+	}
+#endif
 #ifdef CONFIG_USB_EHCI_BIG_ENDIAN_MMIO
 	ehci_big_endian_mmio(ehci) ?
 		writel_be(val, regs) :
