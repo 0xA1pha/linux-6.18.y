@@ -375,6 +375,28 @@
 			};
 		};
 
+		display-bus {
+			compatible = "simple-bus";
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			/*
+			 * MStar GOP0 DMA engine addresses MIU0 starting at
+			 * 0x00000000 while CPU DRAM starts at 0x20000000
+			 * (dma_addr = phys_addr - 0x20000000).
+			 */
+			dma-ranges = <0x0 0x00000000  0x0 0x20000000  0x0 0x80000000>;
+
+			gop: display@1f240400 {
+				compatible = "mstar,mso9385-gop";
+				reg = <0x0 0x1f240400 0x0 0x1e00>,
+				      <0x0 0x1f260000 0x0 0x6000>,
+				      <0x0 0x1f201600 0x0 0x200>;
+				reg-names = "gop", "sc", "clkgen";
+				status = "disabled";
+			};
+		};
+
 		gpu: gpu@1f360000 {
 			compatible = "arm,mali-450";
 			reg = <0x0 0x1f360000 0x0 0x20000>;

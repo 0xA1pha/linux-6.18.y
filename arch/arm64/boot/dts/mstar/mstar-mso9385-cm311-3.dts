@@ -5,6 +5,7 @@
 
 /dts-v1/;
 
+#include <dt-bindings/leds/common.h>
 #include "mstar-mso9385.dtsi"
 
 / {
@@ -21,7 +22,7 @@
 
 	chosen {
 		stdout-path = "serial0";
-		bootargs = "console=ttyS0,115200n8 earlycon root=/dev/mmcblk0p5 rootfstype=ext4 rw rootwait";
+		bootargs = "console=tty1 console=ttyS0,115200n8 earlycon root=/dev/mmcblk0p5 rootfstype=ext4 rw rootwait";
 	};
 
 	/*
@@ -33,6 +34,23 @@
 		device_type = "memory";
 		reg = <0x0 0x20200000 0x0 0x3a000000>,
 		      <0x0 0x60000000 0x0 0x40000000>;
+	};
+
+	/*
+	 * Front-panel bi-color (green/red) status LED is driven by a single
+	 * complementary GPIO on PAD_SAR4 (Utopia #33, Linux gpio 32):
+	 *   0 (low)  = Green (active / running)
+	 *   1 (high) = Red   (standby / alert)
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led-standby {
+			function = LED_FUNCTION_STANDBY;
+			color = <LED_COLOR_ID_RED>;
+			gpios = <&gpio 32 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
 	};
 
 	reg_usb_vbus: regulator-usb-vbus {
@@ -53,6 +71,20 @@
 		regulator-max-microvolt = <1030000>;
 		regulator-always-on;
 		regulator-boot-on;
+	};
+};
+
+&gpio {
+	/*
+	 * PM_GPIO4 (RIU 0x000f08, Utopia #10, Linux gpio 9) controls the main
+	 * board power rail (PWR_ON). Driving it low immediately cuts power to
+	 * the CPU/DRAM/HDMI rails into standby, so lock it high in kernel.
+	 */
+	pwr-on-hog {
+		gpio-hog;
+		gpios = <9 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "board-pwr-en";
 	};
 };
 
@@ -106,6 +138,10 @@
 };
 
 &ir {
+	status = "okay";
+};
+
+&gop {
 	status = "okay";
 };
 
