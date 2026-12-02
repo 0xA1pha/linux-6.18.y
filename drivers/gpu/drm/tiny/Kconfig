@@ -67,16 +67,24 @@ config DRM_GM12U320
 	 for video transfer over USB2/3, such as the Acer C120 mini projector.
 
 config DRM_MSTAR_MSO9385_GOP
-	tristate "DRM support for MStar MSO9385 GOP0 HDMI display"
+	tristate "DRM support for MStar MSO9385 Multi-Plane GOP + HDMI 2.0b"
 	depends on DRM && OF
 	depends on ARCH_MSTAR || COMPILE_TEST
+	select CEC_NOTIFIER
 	select DRM_CLIENT_SELECTION
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_HDMI_HELPER
+	select DRM_DISPLAY_HDMI_STATE_HELPER
 	select DRM_GEM_DMA_HELPER
 	select DRM_KMS_HELPER
+	select I2C
+	select I2C_ALGOBIT
 	help
 	  Choose this option if you have an MStar / MediaTek MSO9385 (C2P)
-	  SoC with bootloader-initialized HDMI output and want DRM/KMS and
-	  framebuffer console scanout via GOP0 (GWIN0).
+	  SoC and want DRM/KMS support with multi-plane GOP0..GOP3 hardware
+	  OSD layers, dynamic HDMI 2.0b modesetting (up to 4K60 4:4:4 and
+	  4K60 4:2:0), DDC EDID/SCDC, HPD detection, RGB/YCbCr CSC & AVI/VSIF
+	  InfoFrames, and CEC notifier integration.
 
 	  If M is selected the module will be called mso9385-gop.
 
