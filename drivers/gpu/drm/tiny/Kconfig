@@ -66,6 +66,20 @@ config DRM_GM12U320
 	 This is a KMS driver for projectors which use the GM12U320 chipset
 	 for video transfer over USB2/3, such as the Acer C120 mini projector.
 
+config DRM_MSTAR_MSO9385_GOP
+	tristate "DRM support for MStar MSO9385 GOP0 HDMI display"
+	depends on DRM && OF
+	depends on ARCH_MSTAR || COMPILE_TEST
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_DMA_HELPER
+	select DRM_KMS_HELPER
+	help
+	  Choose this option if you have an MStar / MediaTek MSO9385 (C2P)
+	  SoC with bootloader-initialized HDMI output and want DRM/KMS and
+	  framebuffer console scanout via GOP0 (GWIN0).
+
+	  If M is selected the module will be called mso9385-gop.
+
 config DRM_PANEL_MIPI_DBI
 	tristate "DRM support for MIPI DBI compatible panels"
 	depends on DRM && SPI
