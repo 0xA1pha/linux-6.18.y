@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/seq_file.h>
 #include <linux/string.h>
 #include <linux/timer.h>
@@ -75,6 +76,7 @@ struct mso9385_cec {
 	int irq;
 	unsigned long clk_rate;
 	bool enabled;
+	u8 log_addr;
 
 	enum mso9385_tx_state tx_state;
 	unsigned long tx_deadline;
@@ -119,20 +121,9 @@ static void mso9385_cec_cancel_tx(struct mso9385_cec *cec)
 	timer_delete(&cec->tx_poll);
 }
 
-static int mso9385_cec_adap_enable(struct cec_adapter *adap, bool enable)
+static void mso9385_cec_hw_enable(struct mso9385_cec *cec, u8 la)
 {
-	struct mso9385_cec *cec = cec_get_drvdata(adap);
 	u8 val;
-
-	guard(mutex)(&cec->lock);
-	if (!enable) {
-		cec->enabled = false;
-		mso9385_cec_cancel_tx(cec);
-		writeb(CEC_IRQ_MASK_ALL, cec->regs + CEC_IRQ_MASK);
-		writeb(0x00, cec->regs + CEC_CTRL0);
-		mso9385_cec_clear_irq(cec, CEC_IRQ_ALL);
-		return 0;
-	}
 
 	writeb(CEC_IRQ_MASK_ALL, cec->regs + CEC_IRQ_MASK);
 	mso9385_cec_clear_irq(cec, CEC_IRQ_ALL);
@@ -147,12 +138,31 @@ static int mso9385_cec_adap_enable(struct cec_adapter *adap, bool enable)
 	writeb(CEC_CTRL0_EN, cec->regs + CEC_CTRL0);
 	/* mhal_CEC_Init uses fixed timing; no per-message field is known. */
 	writeb(0x63, cec->regs + CEC_FREE_TIME);
-	writeb((CEC_LOG_ADDR_UNREGISTERED << 4) | 0x07, cec->regs + CEC_LOG_ADDR);
+	writeb(((la & 0x0f) << 4) | 0x07, cec->regs + CEC_LOG_ADDR);
 	mso9385_cec_program_clock(cec);
 
 	mso9385_cec_clear_irq(cec, CEC_IRQ_ALL);
 	writeb(0xff, cec->regs + CEC_RX_CLEAR);
 	writeb(CEC_IRQ_MASK_RX_TX, cec->regs + CEC_IRQ_MASK);
+}
+
+static int mso9385_cec_adap_enable(struct cec_adapter *adap, bool enable)
+{
+	struct mso9385_cec *cec = cec_get_drvdata(adap);
+
+	guard(mutex)(&cec->lock);
+	if (!enable) {
+		cec->enabled = false;
+		cec->log_addr = CEC_LOG_ADDR_UNREGISTERED;
+		mso9385_cec_cancel_tx(cec);
+		writeb(CEC_IRQ_MASK_ALL, cec->regs + CEC_IRQ_MASK);
+		writeb(0x00, cec->regs + CEC_CTRL0);
+		mso9385_cec_clear_irq(cec, CEC_IRQ_ALL);
+		return 0;
+	}
+
+	cec->log_addr = CEC_LOG_ADDR_UNREGISTERED;
+	mso9385_cec_hw_enable(cec, cec->log_addr);
 	cec->enabled = true;
 
 	return 0;
@@ -166,6 +176,7 @@ static int mso9385_cec_adap_log_addr(struct cec_adapter *adap, u8 logical_addr)
 	u8 reg;
 
 	guard(mutex)(&cec->lock);
+	cec->log_addr = la;
 	reg = readb(cec->regs + CEC_LOG_ADDR) & 0x0f;
 	writeb((la << 4) | reg, cec->regs + CEC_LOG_ADDR);
 
@@ -410,6 +421,52 @@ static void mso9385_cec_remove(struct platform_device *pdev)
 	cec_unregister_adapter(cec->adap);
 }
 
+static int mso9385_cec_suspend(struct device *dev)
+{
+	struct mso9385_cec *cec = dev_get_drvdata(dev);
+	u8 val;
+
+	timer_delete_sync(&cec->tx_poll);
+	disable_irq(cec->irq);
+
+	mutex_lock(&cec->lock);
+	cec->tx_state = TX_IDLE;
+	writeb(CEC_IRQ_MASK_ALL, cec->regs + CEC_IRQ_MASK);
+	writeb(0x00, cec->regs + CEC_CTRL0);
+	mso9385_cec_clear_irq(cec, CEC_IRQ_ALL);
+	val = readb(cec->regs + CEC_PWR_CTRL) | CEC_PWR_PD;
+	writeb(val, cec->regs + CEC_PWR_CTRL);
+	mutex_unlock(&cec->lock);
+
+	clk_disable_unprepare(cec->clk);
+	return 0;
+}
+
+static int mso9385_cec_resume(struct device *dev)
+{
+	struct mso9385_cec *cec = dev_get_drvdata(dev);
+	int ret;
+
+	ret = clk_prepare_enable(cec->clk);
+	if (ret)
+		return ret;
+
+	mutex_lock(&cec->lock);
+	if (cec->enabled) {
+		mso9385_cec_hw_enable(cec, cec->log_addr);
+	} else {
+		writeb(CEC_IRQ_MASK_ALL, cec->regs + CEC_IRQ_MASK);
+		mso9385_cec_clear_irq(cec, CEC_IRQ_ALL);
+	}
+	mutex_unlock(&cec->lock);
+
+	enable_irq(cec->irq);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mso9385_cec_pm_ops,
+				mso9385_cec_suspend, mso9385_cec_resume);
+
 static const struct of_device_id mso9385_cec_of_match[] = {
 	{ .compatible = "mstar,mso9385-cec" },
 	{ /* sentinel */ }
@@ -422,6 +479,7 @@ static struct platform_driver mso9385_cec_driver = {
 	.driver = {
 		.name = "mso9385-cec",
 		.of_match_table = mso9385_cec_of_match,
+		.pm = pm_sleep_ptr(&mso9385_cec_pm_ops),
 	},
 };
 module_platform_driver(mso9385_cec_driver);
