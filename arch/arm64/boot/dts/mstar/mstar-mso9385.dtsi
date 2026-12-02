@@ -190,6 +190,15 @@
 			#gpio-cells = <2>;
 		};
 
+		cec: cec@1f002200 {
+			compatible = "mstar,mso9385-cec";
+			reg = <0x0 0x1f002200 0x0 0x200>;
+			interrupts-extended = <&intc_irq0 GIC_SPI 0x35 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal12m>;
+			hdmi-phandle = <&gop>;
+			status = "disabled";
+		};
+
 		thermal: thermal@1f002800 {
 			compatible = "mstar,mso9385-thermal";
 			reg = <0x0 0x1f002800 0x0 0x200>,
@@ -381,7 +390,7 @@
 			#size-cells = <2>;
 			ranges;
 			/*
-			 * MStar GOP0 DMA engine addresses MIU0 starting at
+			 * MStar GOP0..GOP3 DMA engines address MIU0 starting at
 			 * 0x00000000 while CPU DRAM starts at 0x20000000
 			 * (dma_addr = phys_addr - 0x20000000).
 			 */
@@ -390,9 +399,20 @@
 			gop: display@1f240400 {
 				compatible = "mstar,mso9385-gop";
 				reg = <0x0 0x1f240400 0x0 0x1e00>,
-				      <0x0 0x1f260000 0x0 0x6000>,
-				      <0x0 0x1f201600 0x0 0x200>;
-				reg-names = "gop", "sc", "clkgen";
+				      <0x0 0x1f260000 0x0 0xe000>,
+				      <0x0 0x1f201600 0x0 0x200>,
+				      <0x0 0x1f206600 0x0 0x200>,
+				      <0x0 0x1f206200 0x0 0x200>,
+				      <0x0 0x1f203c00 0x0 0x200>,
+				      <0x0 0x1f224200 0x0 0x200>,
+				      <0x0 0x1f226000 0x0 0x200>,
+				      <0x0 0x1f242200 0x0 0x200>,
+				      <0x0 0x1f2e5400 0x0 0xe00>;
+				reg-names = "gop", "sc", "clkgen", "clkgen2",
+					    "lpll", "chiptop", "dac_div",
+					    "sc_pll", "dac_pll", "hdmitx";
+				interrupts-extended = <&intc_irq0 GIC_SPI 0x14 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "vsync";
 				status = "disabled";
 			};
 		};

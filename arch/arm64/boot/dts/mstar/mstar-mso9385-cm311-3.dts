@@ -37,13 +37,20 @@
 	};
 
 	/*
-	 * Front-panel bi-color (green/red) status LED is driven by a single
-	 * complementary GPIO on PAD_SAR4 (Utopia #33, Linux gpio 32):
-	 *   0 (low)  = Green (active / running)
-	 *   1 (high) = Red   (standby / alert)
+	 * Front-panel bi-color (green/red) status LEDs are driven by two
+	 * independent SAR digital output GPIOs:
+	 *   - PAD_SAR3 (Linux gpio 31, RIU 0x001424 BIT(3)): Green (power)
+	 *   - PAD_SAR4 (Linux gpio 32, RIU 0x001424 BIT(4)): Red (standby)
 	 */
 	leds {
 		compatible = "gpio-leds";
+
+		led-power {
+			function = LED_FUNCTION_POWER;
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&gpio 31 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+		};
 
 		led-standby {
 			function = LED_FUNCTION_STANDBY;
@@ -142,6 +149,11 @@
 };
 
 &gop {
+	hpd-gpios = <&gpio 11 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+&cec {
 	status = "okay";
 };
 
