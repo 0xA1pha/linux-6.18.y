@@ -14,6 +14,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hdmi.h>
+#include <linux/hrtimer.h>
 #include <linux/i2c.h>
 #include <linux/i2c-algo-bit.h>
 #include <linux/interrupt.h>
@@ -29,11 +30,23 @@
 #include <soc/mstar/miu.h>
 
 #include <drm/clients/drm_client_setup.h>
+#include <drm/display/drm_hdmi_audio_helper.h>
 #include <drm/display/drm_hdmi_cec_helper.h>
 #include <drm/display/drm_hdmi_helper.h>
 #include <drm/display/drm_hdmi_state_helper.h>
 #include <drm/display/drm_scdc_helper.h>
 
+#if IS_ENABLED(CONFIG_SND_SOC)
+#include <linux/dma-direct.h>
+#include <linux/firmware.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_reserved_mem.h>
+#include <sound/hdmi-codec.h>
+#include <sound/pcm.h>
+#include <sound/pcm_params.h>
+#include <sound/soc.h>
+#endif
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
@@ -568,8 +581,49 @@
 #define HDMITX_ATOP_PREEMP_6F	0x6f
 #define HDMITX_ATOP_CTRL_79	0x79
 
-/* HDMITX_HDCP (0x172e, 0x1f2e5c00) */
+/* HDMITX_HDCP / Audio TX control (0x172e, 0x1f2e5c00) */
 #define HDMITX_HDCP_CTRL_05	0x05
+#define  HDMITX_AUD_FIFO_MUTE	BIT(0)
+#define  HDMITX_AUD_ON_MASK	0x1087
+#define  HDMITX_AUD_ON_VAL	0x1086
+#define  HDMITX_AUD_OFF_VAL	0x1003
+#define  HDMITX_AUD_CH_MASK	0x0070
+#define  HDMITX_AUD_CH_2CH	0x0060
+#define  HDMITX_AUD_CH_8CH	0x0010
+#define  HDMITX_AUD_SRC_MASK	0x0300
+#define  HDMITX_AUD_SRC_I2S	0x0000
+#define  HDMITX_AUD_SRC_SPDIF	0x0100
+#define HDMITX_HDCP_CS0		0x0a
+#define HDMITX_HDCP_CS1		0x0b
+#define HDMITX_HDCP_CS2		0x0c
+
+/* Audio HwDma_Reader1 offsets inside aud-mad window (0x1f225200, size 0xe00) */
+#define AUD_HWDMA1_OFF		0x0500	/* 0x1f225700 = bank 0x112b[0x40..0x47] */
+#define HWDMA1_CTRL		0x00
+#define  HWDMA1_CTRL_EN		BIT(0)
+#define  HWDMA1_CTRL_LATCH_LVL	BIT(4)
+#define  HWDMA1_CTRL_RUN	BIT(8)
+#define  HWDMA1_CTRL_CFG	0x2402
+#define  HWDMA1_CTRL_RST	0x6402
+#define HWDMA1_WR_INC		0x01	/* write delta in 16-byte DMA units */
+#define HWDMA1_BASE_MID		0x02	/* dma_addr[27:12] */
+#define HWDMA1_SIZE		0x03	/* buffer size in 16-byte DMA units */
+#define HWDMA1_OVERRUN		0x04
+#define HWDMA1_UNDERRUN		0x05
+#define HWDMA1_LEVEL		0x06	/* queued level in 16-byte DMA units */
+#define AUD_HWDMA1_RATE_OFF	0x0640	/* 0x1f225840 = 112c[0x10] rate div */
+#define AUD_HWDMA1_CFG_OFF	0x0760	/* 0x1f225960 = 112c[0x58] rate shift */
+
+/* 64 KiB DMA ring = 4096 16-byte units = 8192 stereo S24_LE frames */
+#define MSO9385_AUD_DMA_BYTES		65536
+#define MSO9385_AUD_MAX_FRAMES		(MSO9385_AUD_DMA_BYTES / 8)
+
+/* Audio R2 + SE-DSP (DSP2) coprocessor firmware layout (16 MiB MIU0 pool) */
+#define MSO9385_AUD_DSP_FW_NAME		"mstar/aucode_adec_r2.bin"
+#define MSO9385_AUD_DSP_POOL_BYTES	SZ_16M
+#define MSO9385_AUD_R2_SHM_OFF		0x006000
+#define MSO9385_AUD_R2_CODE2_OFF	0x006b00
+#define MSO9385_AUD_SE_DSP_OFF		0x7c0000
 
 /* GOP0 starts 54 pixel clocks before the end of horizontal back porch. */
 #define MSO9385_GOP_PIPE_DELAY	54
@@ -619,6 +673,41 @@ struct mso9385_ddc {
 	u8 sda_out;
 };
 
+#if IS_ENABLED(CONFIG_SND_SOC)
+struct mso9385_audio {
+	struct platform_device *card_pdev;
+	struct snd_soc_card card;
+	struct snd_soc_dai_link dai_link;
+	struct snd_soc_dai_link_component cpu;
+	struct snd_soc_dai_link_component codec;
+	struct snd_soc_dai_link_component platform;
+
+	void *hw_dma_area;
+	dma_addr_t hw_dma_addr;
+	void *dsp_dma_area;
+	dma_addr_t dsp_dma_addr;
+	bool dsp_from_rmem;
+
+	struct mutex init_lock;
+	spinlock_t lock;
+	struct snd_pcm_substream *substream;
+	struct hrtimer period_timer;
+	ktime_t period_kt;
+	snd_pcm_uframes_t appl_ptr;
+	u64 hw_units_pushed;
+	bool running;
+	bool hw_inited;
+	bool dsp_loaded;
+
+	bool tx_active;
+	bool tx_muted;
+	unsigned int tx_rate;
+	unsigned int tx_channels;
+	u8 tx_cs0;
+	u8 tx_cs3;
+};
+#endif
+
 struct mso9385_gop {
 	struct drm_device drm;
 	struct drm_crtc crtc;
@@ -641,6 +730,12 @@ struct mso9385_gop {
 	void __iomem *mvop_base;
 	void __iomem *ipmux_base;
 	void __iomem *hdmitx_hdr_base;
+	void __iomem *aud_mad_base;
+	void __iomem *aud_clk_base;
+
+#if IS_ENABLED(CONFIG_SND_SOC)
+	struct mso9385_audio audio;
+#endif
 
 	struct mso9385_ddc ddc;
 	struct gpio_desc *hpd_gpio;
@@ -2501,6 +2596,9 @@ static void mso9385_hdmi_link_bad_work(struct work_struct *work)
 	}
 }
 
+static void mso9385_hdmi_audio_apply_tx(struct mso9385_gop *gop,
+					u64 tmds_char_rate);
+
 static void mso9385_crtc_atomic_enable(struct drm_crtc *crtc,
 				       struct drm_atomic_state *state)
 {
@@ -2549,6 +2647,8 @@ static void mso9385_crtc_atomic_enable(struct drm_crtc *crtc,
 		 */
 		if (!ret) {
 			mso9385_hdmi_set_tmds_on(gop, true);
+			mso9385_hdmi_audio_apply_tx(gop,
+						    conn_state->hdmi.tmds_char_rate);
 			riu_update_bits(pkt, HDMITX_PKT_GCP_DEPTH, 0x010f,
 					hdmi && dc ? HDMITX_GCP_CD_30 : 0);
 			riu_update_bits(pkt, HDMITX_PKT_GCP_CTRL, 0x007f,
@@ -2996,6 +3096,1052 @@ static int mso9385_hdmi_atomic_check(struct drm_connector *connector,
 	return 0;
 }
 
+/* -------------------------------------------------------------------------
+ * HDMI Audio TX (ACR / Channel Status / InfoFrame) & HwDma_Reader1 ASoC PCM
+ * ------------------------------------------------------------------------- */
+
+#if IS_ENABLED(CONFIG_SND_SOC)
+
+struct mso9385_aud_reg {
+	u32 reg;
+	u8 mask;
+	u8 val;
+};
+
+#define AUD_REG_DELAY	0xffffff
+
+static void __iomem *mso9385_aud_reg_addr(struct mso9385_gop *gop, u32 reg24)
+{
+	if (reg24 >= 0x112900 && reg24 < 0x113000)
+		return gop->aud_mad_base + (((reg24 - 0x112900) << 1) - (reg24 & 1));
+	if (reg24 >= 0x163c00 && reg24 < 0x163f00)
+		return gop->aud_clk_base + (((reg24 - 0x163c00) << 1) - (reg24 & 1));
+
+	return NULL;
+}
+
+static u8 mso9385_aud_rb(struct mso9385_gop *gop, u32 reg24)
+{
+	void __iomem *addr = mso9385_aud_reg_addr(gop, reg24);
+
+	return addr ? readb(addr) : 0;
+}
+
+static void mso9385_aud_wb(struct mso9385_gop *gop, u32 reg24, u8 mask, u8 val)
+{
+	void __iomem *addr = mso9385_aud_reg_addr(gop, reg24);
+	u8 orig;
+
+	if (!addr)
+		return;
+
+	if (mask == 0xff) {
+		writeb(val, addr);
+	} else {
+		orig = readb(addr);
+		writeb((orig & ~mask) | (val & mask), addr);
+	}
+}
+
+static void mso9385_aud_w16(struct mso9385_gop *gop, u32 reg24, u16 mask, u16 val)
+{
+	void __iomem *addr = mso9385_aud_reg_addr(gop, reg24 & ~1U);
+	u16 orig;
+
+	if (!addr)
+		return;
+
+	if (mask == 0xffff) {
+		writew(val, addr);
+	} else {
+		orig = readw(addr);
+		writew((orig & ~mask) | (val & mask), addr);
+	}
+}
+
+static void mso9385_aud_write_tbl(struct mso9385_gop *gop,
+				  const struct mso9385_aud_reg *tbl,
+				  size_t count)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		if (tbl[i].reg == AUD_REG_DELAY) {
+			if (tbl[i].val)
+				msleep(tbl[i].val);
+			continue;
+		}
+		mso9385_aud_wb(gop, tbl[i].reg, tbl[i].mask, tbl[i].val);
+	}
+}
+
+/*
+ * Hardware audio clock, PLL, synthesizer, MIU arbiter and output mux init
+ * sequence (AudioPreInitTbl_Clock_0 + Clock_1 + AudioInitTbl subset).
+ */
+static const struct mso9385_aud_reg mso9385_aud_init_seq[] = {
+	/* Audio PLL (345.6 MHz / 7200 = 48 kHz base) and master audio clocks */
+	{ 0x112c9e, 0xff, 0x20 }, { 0x112c9f, 0xff, 0x1c },
+	{ 0x112c9c, 0xff, 0x00 }, { 0x112c9d, 0xff, 0xc0 },
+	{ 0x112ca0, 0xff, 0x20 }, { 0x112ca1, 0xff, 0x1c },
+	{ 0x112c9c, 0xff, 0x00 }, { 0x112c9d, 0xff, 0x80 },
+	{ 0x112ca2, 0x18, 0x18 },
+	{ 0x112c70, 0xff, 0xd0 }, { 0x112c71, 0xff, 0x12 },
+	{ 0x112c76, 0xff, 0x00 }, { 0x112c77, 0xff, 0x03 },
+	{ 0x163c61, 0x1b, 0x08 }, { 0x163c60, 0x5f, 0x5f },
+	{ 0x163c60, 0x80, 0x00 }, { 0x163c60, 0x80, 0x80 }, { 0x163c60, 0x80, 0x00 },
+	{ 0x163c63, 0x1b, 0x0a }, { 0x163c62, 0x5f, 0x5f },
+	{ 0x163c62, 0x80, 0x00 }, { 0x163c62, 0x80, 0x80 }, { 0x163c62, 0x80, 0x00 },
+	{ 0x112ca4, 0xff, 0xff }, { 0x112ca5, 0xff, 0x1f },
+	{ 0x112cb2, 0x90, 0x90 }, { 0x112cb3, 0x60, 0x60 },
+	{ 0x112ccb, 0x3c, 0x3c },
+	{ 0x163e04, 0x07, 0x05 },
+	{ 0x112b58, 0xff, 0xff }, { 0x112b59, 0xff, 0x01 },
+	{ 0x112b55, 0xf0, 0xf0 },
+	{ 0x112b46, 0xff, 0x00 }, { 0x112b47, 0xff, 0xff },
+	{ 0x112b56, 0xff, 0x30 }, { 0x112b57, 0xff, 0x00 },
+	{ 0x112c6e, 0xff, 0x88 },
+	{ 0x112b50, 0xff, 0x00 }, { 0x112b51, 0xff, 0x00 },
+	{ 0x112b60, 0xff, 0xc0 }, { 0x112b61, 0xff, 0x38 },
+	{ 0x112b62, 0xff, 0x38 }, { 0x112b63, 0xff, 0x38 },
+	{ 0x112b40, 0xff, 0x4e }, { 0x112b41, 0xff, 0x00 },
+	{ 0x112b54, 0xff, 0x00 }, { 0x112b55, 0xff, 0x01 },
+	{ 0x112b52, 0xff, 0x00 }, { 0x112b53, 0xff, 0x00 },
+	{ 0x112b40, 0xff, 0x0c }, { 0x112b41, 0xff, 0x00 },
+	{ 0x112b54, 0x01, 0x01 },
+	/* Master audio soft-reset release (AudioPreInitTbl_Clock_1) */
+	{ 0x112c00, 0xff, 0x0d }, { 0x112c01, 0xff, 0x7f },
+	{ 0x112c00, 0xff, 0x0f }, { 0x112c01, 0xff, 0x7f },
+	{ 0x112c00, 0xff, 0x0d }, { 0x112c01, 0xff, 0x7f },
+	{ 0x112c00, 0xff, 0x00 }, { 0x112c01, 0xff, 0x00 },
+	{ 0x112cdc, 0xff, 0xf0 }, { 0x112cdd, 0xff, 0x3f },
+	{ 0x112cde, 0xff, 0x00 }, { 0x112cdf, 0xff, 0x00 },
+	{ 0x112ce6, 0xff, 0x01 }, { 0x112ce7, 0xff, 0x00 },
+	{ 0x112ce8, 0xff, 0x00 }, { 0x112ce9, 0xff, 0x80 },
+	{ 0x112cec, 0xff, 0x10 }, { 0x112ced, 0xff, 0x00 },
+	{ 0x112cee, 0xff, 0x00 }, { 0x112cef, 0xff, 0x00 },
+	{ AUD_REG_DELAY, 0, 1 },
+	{ 0x112cde, 0xff, 0x00 }, { 0x112cdf, 0xff, 0x08 },
+	{ 0x112cec, 0xff, 0x08 }, { 0x112ced, 0xff, 0x00 },
+	{ 0x112cee, 0xff, 0x00 }, { 0x112cef, 0xff, 0x10 },
+	{ AUD_REG_DELAY, 0, 1 },
+	{ 0x112ce6, 0xff, 0x00 }, { 0x112ce7, 0xff, 0x00 },
+	{ 0x112cdc, 0xff, 0x00 }, { 0x112cdd, 0xff, 0x00 },
+	{ 0x112ce8, 0xff, 0x00 }, { 0x112ce9, 0xff, 0x00 },
+	{ 0x112cec, 0xff, 0x00 }, { 0x112ced, 0xff, 0x00 },
+	{ 0x112cee, 0xff, 0x00 }, { 0x112cef, 0xff, 0x00 },
+	/* Load nominal 48 kHz synthesizers (0x1194) including HDMI-TX */
+	{ 0x112bcf, 0x40, 0x40 }, { 0x112bcf, 0x80, 0x80 },
+	{ 0x112bd6, 0xff, 0x94 }, { 0x112bd7, 0xff, 0x11 },
+	{ 0x112bd8, 0xff, 0x00 }, { 0x112bd9, 0xff, 0x00 },
+	{ 0x112c48, 0x80, 0x80 }, { 0x112bcf, 0xc0, 0x00 },
+	{ 0x112c44, 0xff, 0x10 }, { 0x112c45, 0xff, 0x32 },
+	{ 0x112c46, 0xff, 0x00 }, { 0x112c47, 0xff, 0x00 },
+	{ 0x112c48, 0x1f, 0x18 },
+	{ 0x112ca4, 0x0c, 0x0c },
+	{ 0x112c02, 0xff, 0x1f }, { 0x112c03, 0xff, 0xc0 },
+	{ 0x112cae, 0xff, 0x0e }, { 0x112caf, 0xff, 0x40 },
+	{ 0x112c0a, 0xff, 0x70 }, { 0x112c0b, 0xff, 0x13 },
+	{ 0x112cda, 0xff, 0x2b }, { 0x112cdb, 0xff, 0x03 },
+	{ 0x112cda, 0xff, 0x28 }, { 0x112cdb, 0xff, 0x03 },
+	{ 0x112cf2, 0xff, 0x21 }, { 0x112cf3, 0xff, 0x0f },
+	/* Enable I2S/DMA/HDMI audio clocks and reset FIFOs */
+	{ 0x112c90, 0x5f, 0x00 },
+	{ 0x112c8c, 0x7f, 0x22 },
+	{ 0x112c8d, 0xcb, 0xc8 }, { AUD_REG_DELAY, 0, 1 }, { 0x112c8d, 0x48, 0x00 },
+	{ 0x112c8b, 0xbf, 0x80 },
+	{ 0x112c8a, 0xff, 0xf0 }, { AUD_REG_DELAY, 0, 1 }, { 0x112c8a, 0x60, 0x00 },
+	{ 0x112c5f, 0xff, 0xc0 },
+	{ 0x112c5e, 0xff, 0xf0 }, { AUD_REG_DELAY, 0, 1 }, { 0x112c5e, 0x60, 0x00 },
+	{ 0x112c5e, 0x90, 0x90 },
+	{ 0x112cee, 0xff, 0x03 }, { 0x112cef, 0xff, 0x03 },
+	{ 0x112cec, 0xff, 0x00 }, { 0x112ced, 0xff, 0x18 },
+	{ 0x112c94, 0x01, 0x01 }, { 0x112c95, 0x01, 0x01 },
+	{ 0x112c96, 0x01, 0x01 }, { 0x112c97, 0x01, 0x01 },
+	{ 0x112c98, 0x01, 0x01 }, { 0x112c99, 0x01, 0x01 },
+	{ 0x112c9a, 0x01, 0x01 }, { 0x112c9b, 0x01, 0x01 },
+	/* Audio MIU arbiter & DMA request bridge (112a / 112f / 163d / 163e) */
+	{ 0x112aa2, 0xe0, 0x80 },
+	{ 0x112a44, 0xff, 0x00 }, { 0x112a45, 0xff, 0x80 },
+	{ 0x112ac4, 0xff, 0x00 }, { 0x112ac5, 0xff, 0x80 },
+	{ 0x112a21, 0x04, 0x00 }, { 0x112aa1, 0x04, 0x00 },
+	{ 0x163d03, 0x60, 0x20 }, { 0x163d07, 0x60, 0x20 },
+	{ 0x112940, 0x20, 0x00 },
+	{ 0x163e06, 0x0f, 0x0f }, { 0x163e07, 0x0f, 0x0f },
+	{ 0x112f68, 0xff, 0xff }, { 0x112f69, 0xff, 0xff },
+	{ 0x112f66, 0xff, 0x00 }, { 0x112f67, 0xff, 0x00 },
+	{ 0x112f64, 0xff, 0x00 }, { 0x112f65, 0xff, 0x04 },
+	{ 0x112f62, 0xff, 0x08 }, { 0x112f63, 0xff, 0x20 },
+	{ 0x112f60, 0xff, 0x15 }, { 0x112f61, 0xff, 0x80 },
+	{ 0x112f88, 0xff, 0xff }, { 0x112f89, 0xff, 0xff },
+	{ 0x112f86, 0xff, 0x00 }, { 0x112f87, 0xff, 0x00 },
+	{ 0x112f84, 0xff, 0x00 }, { 0x112f85, 0xff, 0x04 },
+	{ 0x112f82, 0xff, 0x08 }, { 0x112f83, 0xff, 0x20 },
+	{ 0x112f80, 0xff, 0x15 }, { 0x112f81, 0xff, 0x80 },
+	{ 0x163d88, 0xff, 0xff }, { 0x163d89, 0xff, 0xff },
+	{ 0x163d86, 0xff, 0x00 }, { 0x163d87, 0xff, 0x00 },
+	{ 0x163d84, 0xff, 0x00 }, { 0x163d85, 0xff, 0x04 },
+	{ 0x163d82, 0xff, 0x08 }, { 0x163d83, 0xff, 0x20 },
+	{ 0x163d80, 0xff, 0x15 }, { 0x163d81, 0xff, 0x80 },
+	{ 0x163da8, 0xff, 0xff }, { 0x163da9, 0xff, 0xff },
+	{ 0x163da6, 0xff, 0x00 }, { 0x163da7, 0xff, 0x00 },
+	{ 0x163da4, 0xff, 0x00 }, { 0x163da5, 0xff, 0x04 },
+	{ 0x163da2, 0xff, 0x08 }, { 0x163da3, 0xff, 0x20 },
+	{ 0x163da0, 0xff, 0x15 }, { 0x163da1, 0xff, 0x80 },
+	{ 0x163e28, 0xff, 0xff }, { 0x163e29, 0xff, 0xff },
+	{ 0x163e26, 0xff, 0x00 }, { 0x163e27, 0xff, 0x00 },
+	{ 0x163e24, 0xff, 0x00 }, { 0x163e25, 0xff, 0x04 },
+	{ 0x163e22, 0xff, 0x08 }, { 0x163e23, 0xff, 0x20 },
+	{ 0x163e20, 0xff, 0x15 }, { 0x163e21, 0xff, 0x80 },
+	{ 0x112a58, 0x02, 0x00 }, { 0x112ad8, 0x02, 0x00 },
+	/* Output stage & HDMI-TX internal audio path (CH6 = HwDma_Reader1) */
+	{ 0x112d01, 0xff, 0x0c }, { 0x112d03, 0xff, 0x0c },
+	{ 0x112d05, 0xff, 0x0c }, { 0x112d07, 0xff, 0x0c },
+	{ 0x112d09, 0xff, 0x0c }, { 0x112d0b, 0xff, 0x0c },
+	{ 0x112d0f, 0xff, 0x0c },
+	{ 0x112d20, 0x80, 0x00 }, { 0x112d21, 0xff, 0xc8 },
+	{ 0x112d22, 0x3f, 0x3f }, { 0x112d23, 0x01, 0x01 },
+	{ 0x112d31, 0x02, 0x00 },
+	{ 0x112b42, 0xff, 0x00 },
+	{ 0x112d50, 0xff, 0xff }, { 0x112d51, 0xff, 0xff },
+	{ 0x112d52, 0xff, 0xff }, { 0x112d53, 0xff, 0xff },
+	{ 0x112d54, 0xff, 0x45 }, { 0x112d55, 0xff, 0x05 },
+	{ 0x112d5d, 0xff, 0x0c },
+	{ 0x112d8e, 0xff, 0x00 }, { 0x112d8f, 0xff, 0x00 },
+	{ 0x112dc0, 0xff, 0xb5 }, { 0x112dc1, 0xff, 0x00 },
+	{ 0x112c58, 0x04, 0x04 },
+	/* Route HwDma_Reader1 (0x8f) to DSP2 CH6 (0x112c67) */
+	{ 0x112c60, 0xff, 0x80 }, { 0x112c61, 0xff, 0x80 },
+	{ 0x112c62, 0xff, 0x80 }, { 0x112c63, 0xff, 0x87 },
+	{ 0x112c64, 0xff, 0x80 }, { 0x112c65, 0xff, 0x80 },
+	{ 0x112c66, 0xff, 0x80 }, { 0x112c67, 0xff, 0x8f },
+	{ 0x112c68, 0xff, 0x80 }, { 0x112c69, 0xff, 0x83 },
+	{ 0x112c6a, 0xff, 0x80 }, { 0x112c6b, 0xff, 0x87 },
+	/* Reset & enable audio MIU request interface */
+	{ 0x112a20, 0x40, 0x40 }, { AUD_REG_DELAY, 0, 1 }, { 0x112a20, 0x40, 0x00 },
+};
+
+static void mso9385_audio_halt_dsp(struct mso9385_gop *gop)
+{
+	if (!gop->aud_mad_base || !gop->aud_clk_base)
+		return;
+
+	mso9385_aud_wb(gop, 0x112cb2, 0x01, 0x00);
+	mso9385_aud_wb(gop, 0x112980, 0xff, 0x00);
+	gop->audio.dsp_loaded = false;
+}
+
+static void mso9385_audio_init_r2_shm(u8 *base)
+{
+	static const struct {
+		u16 off;
+		u32 val;
+	} shm_init[] = {
+		{ 496, 9000 }, { 500, 6750 }, { 504, 6750 },
+		{ 524, 0x11940000 }, { 528, 96 }, { 532, 96 },
+		{ 540, 1 }, { 548, 4608 }, { 564, 1 },
+		{ 568, 100 }, { 572, 100 }, { 580, 0x7fffffff },
+		{ 996, 0x7fffffff }, { 1024, 8192 }, { 1032, 19200 },
+		{ 1048, 0x12345677 }, { 1104, 256 }, { 1108, 256 },
+		{ 1112, 50 }, { 1120, 2 },
+	};
+	unsigned int it, i;
+
+	for (it = 0; it < 2; it++) {
+		u8 *blk = base + MSO9385_AUD_R2_SHM_OFF + 0x290 * (it + 1);
+
+		for (i = 0; i < ARRAY_SIZE(shm_init); i++)
+			*(__le32 *)(blk + shm_init[i].off) = cpu_to_le32(shm_init[i].val);
+	}
+}
+
+/*
+ * Boot the Audio R2 coprocessor (which in turn loads the SE-DSP/DSP2 sound
+ * mixer into IDMA SRAM) so HwDma_Reader1 (CH6) is mixed onto HDMI-TX I2S.
+ */
+static void mso9385_audio_boot_dsp(struct mso9385_gop *gop)
+{
+	struct mso9385_audio *aud = &gop->audio;
+	struct device *dev = gop->drm.dev;
+	const struct firmware *fw;
+	u32 r2_miu, se_miu;
+	unsigned int i;
+	bool ready = false;
+	int ret;
+
+	if (aud->dsp_loaded)
+		return;
+
+	ret = request_firmware(&fw, MSO9385_AUD_DSP_FW_NAME, dev);
+	if (ret) {
+		dev_warn_once(dev, "Audio DSP firmware '%s' unavailable (%d); HDMI audio inactive\n",
+			      MSO9385_AUD_DSP_FW_NAME, ret);
+		return;
+	}
+
+	if (fw->size <= MSO9385_AUD_R2_CODE2_OFF ||
+	    fw->size > MSO9385_AUD_SE_DSP_OFF) {
+		dev_err(dev, "Invalid Audio DSP firmware size: %zu\n", fw->size);
+		release_firmware(fw);
+		return;
+	}
+
+	if (!aud->dsp_dma_area) {
+		struct device_node *np;
+		struct reserved_mem *rmem = NULL;
+
+		np = of_parse_phandle(dev->of_node, "memory-region", 0);
+		if (np) {
+			rmem = of_reserved_mem_lookup(np);
+			of_node_put(np);
+		}
+		if (rmem && rmem->size >= MSO9385_AUD_DSP_POOL_BYTES) {
+			aud->dsp_dma_area = devm_memremap(dev, rmem->base,
+							  MSO9385_AUD_DSP_POOL_BYTES,
+							  MEMREMAP_WC);
+			if (IS_ERR(aud->dsp_dma_area)) {
+				dev_err(dev, "Failed to map Audio DSP reserved memory: %ld\n",
+					PTR_ERR(aud->dsp_dma_area));
+				aud->dsp_dma_area = NULL;
+				release_firmware(fw);
+				return;
+			}
+			aud->dsp_dma_addr = phys_to_dma(dev, rmem->base);
+			aud->dsp_from_rmem = true;
+		} else {
+			aud->dsp_dma_area = dma_alloc_coherent(dev,
+							       MSO9385_AUD_DSP_POOL_BYTES,
+							       &aud->dsp_dma_addr,
+							       GFP_KERNEL);
+			if (!aud->dsp_dma_area) {
+				dev_err(dev, "Failed to allocate 16 MiB Audio DSP pool\n");
+				release_firmware(fw);
+				return;
+			}
+		}
+	}
+
+	r2_miu = (u32)aud->dsp_dma_addr;
+	se_miu = r2_miu + MSO9385_AUD_SE_DSP_OFF;
+
+	/* HAL_MAD2_SetMemInfo: program DSP2 (SE) & Audio R2 MIU0 windows */
+	mso9385_aud_wb(gop, 0x112b41, 0x01, 0x00);
+	mso9385_aud_w16(gop, 0x112a20, 0x0001, 0x0000);
+	mso9385_aud_w16(gop, 0x112ddc, 0xff00, 0x0000);
+	mso9385_aud_w16(gop, 0x112aa0, 0x04ff, 0x0400);
+
+	mso9385_aud_wb(gop, 0x112a23, 0xff, (se_miu >> 4) & 0xff);
+	mso9385_aud_w16(gop, 0x112a24, 0xffff, (se_miu >> 12) & 0xffff);
+	mso9385_aud_w16(gop, 0x112a48, 0xffff, (se_miu >> 28) & 0xffff);
+	mso9385_aud_wb(gop, 0x112aa3, 0xff, (se_miu >> 4) & 0xff);
+	mso9385_aud_w16(gop, 0x112aa4, 0xffff, (se_miu >> 12) & 0xffff);
+	mso9385_aud_w16(gop, 0x112ac8, 0xffff, (se_miu >> 28) & 0xffff);
+	mso9385_aud_w16(gop, 0x112aa0, 0xffff, 0x0400);
+
+	mso9385_aud_w16(gop, 0x112a2a, 0x00ff, 0x0002);
+	mso9385_aud_w16(gop, 0x112a26, 0xffff, 0x0210);
+	mso9385_aud_w16(gop, 0x112a28, 0xff00, 0x1f00);
+	mso9385_aud_w16(gop, 0x112a2a, 0x00ff, 0x0003);
+	mso9385_aud_w16(gop, 0x112a26, 0xffff, 0x0230);
+	mso9385_aud_w16(gop, 0x112a28, 0xff00, 0x1f00);
+	mso9385_aud_w16(gop, 0x112aaa, 0x00ff, 0x0002);
+	mso9385_aud_w16(gop, 0x112aa6, 0xffff, 0x0250);
+	mso9385_aud_w16(gop, 0x112aa8, 0xff00, 0x1f00);
+	mso9385_aud_w16(gop, 0x112aaa, 0x00ff, 0x0003);
+	mso9385_aud_w16(gop, 0x112aa6, 0xffff, 0x0270);
+	mso9385_aud_w16(gop, 0x112aa8, 0xff00, 0x1f00);
+
+	mso9385_aud_w16(gop, 0x112a90, 0xffff, (se_miu >> 12) & 0xffff);
+	mso9385_aud_wb(gop, 0x112ac0, 0x0f, (se_miu >> 28) & 0x0f);
+
+	mso9385_aud_w16(gop, 0x112a20, 0x0040, 0x0040);
+	mso9385_aud_w16(gop, 0x112a20, 0x0080, 0x0080);
+	mso9385_aud_w16(gop, 0x112a20, 0x0080, 0x0000);
+	mso9385_aud_w16(gop, 0x112a20, 0x0040, 0x0000);
+
+	mso9385_aud_w16(gop, 0x112aa0, 0x0040, 0x0040);
+	mso9385_aud_w16(gop, 0x112aa0, 0x0080, 0x0080);
+	msleep(1);
+	mso9385_aud_w16(gop, 0x112aa0, 0x0080, 0x0000);
+	mso9385_aud_w16(gop, 0x112aa0, 0x0040, 0x0000);
+
+	mso9385_aud_wb(gop, 0x112cb2, 0x01, 0x00);
+	mso9385_aud_wb(gop, 0x112980, 0xff, 0x00);
+
+	mso9385_aud_w16(gop, 0x112982, 0xffff, r2_miu & 0xffff);
+	mso9385_aud_w16(gop, 0x112984, 0xffff, (r2_miu >> 16) & 0xffff);
+	mso9385_aud_w16(gop, 0x112986, 0xffff, r2_miu & 0xffff);
+	mso9385_aud_w16(gop, 0x112988, 0xffff, (r2_miu >> 16) & 0xffff);
+	mso9385_aud_w16(gop, 0x11299a, 0xffff, 0x0000);
+	mso9385_aud_w16(gop, 0x11299c, 0xffff, 0xffff);
+	mso9385_aud_w16(gop, 0x11299e, 0xffff, 0x0000);
+	mso9385_aud_w16(gop, 0x1129a0, 0xffff, 0xffff);
+	mso9385_aud_w16(gop, 0x1129aa, 0xffff, 0x9000);
+	mso9385_aud_w16(gop, 0x1129ac, 0xffff, 0xb000);
+	mso9385_aud_w16(gop, 0x1129b0, 0xffff, 0x0017);
+	mso9385_aud_w16(gop, 0x1129d6, 0xffff, 0x7000);
+
+	/* Prepare DSP2 IDMA and Audio R2 mailboxes */
+	mso9385_aud_wb(gop, 0x112a80, 0xff, 0x83);
+	mso9385_aud_wb(gop, 0x112980, 0xff, 0x00);
+	mso9385_aud_w16(gop, 0x112e9c, 0xffff, 0x0000);
+	mso9385_aud_w16(gop, 0x112ddc, 0xffff, 0x0000);
+	msleep(1);
+	mso9385_aud_w16(gop, 0x163c44, 0xffff, 0x3213);
+	mso9385_aud_wb(gop, 0x112e89, 0x01, 0x00);
+
+	/* Populate R2 vectors, shared memory parameters, and code image */
+	memcpy(aud->dsp_dma_area, fw->data, MSO9385_AUD_R2_SHM_OFF);
+	memset((u8 *)aud->dsp_dma_area + MSO9385_AUD_R2_SHM_OFF, 0,
+	       MSO9385_AUD_SE_DSP_OFF - MSO9385_AUD_R2_SHM_OFF);
+	mso9385_audio_init_r2_shm(aud->dsp_dma_area);
+	memcpy((u8 *)aud->dsp_dma_area + MSO9385_AUD_R2_CODE2_OFF,
+	       fw->data + MSO9385_AUD_R2_CODE2_OFF,
+	       fw->size - MSO9385_AUD_R2_CODE2_OFF);
+	release_firmware(fw);
+
+	dma_wmb();
+	mstar_flush_miu_pipe();
+
+	/* Release Audio R2 reset and wait for DSP2 load completion (0xe3) */
+	mso9385_aud_wb(gop, 0x112980, 0xff, 0x27);
+	mso9385_aud_wb(gop, 0x112940, 0xff, 0x10);
+	mso9385_aud_wb(gop, 0x112cb2, 0x01, 0x01);
+
+	for (i = 0; i < 250; i++) {
+		if (mso9385_aud_rb(gop, 0x112eae) == 0xe3) {
+			ready = true;
+			break;
+		}
+		usleep_range(1500, 2500);
+	}
+
+	if (!ready) {
+		dev_warn(dev, "Audio R2/DSP2 boot timeout (0x112eae=0x%02x, MIU=0x%08x)\n",
+			 mso9385_aud_rb(gop, 0x112eae), r2_miu);
+		return;
+	}
+
+	/* Complete DSP2 startup handshake (HAL_MAD2_SetMcuCmd(0xf3)) */
+	mso9385_aud_w16(gop, 0x112e9c, 0xffff, 0x00f3);
+	mso9385_aud_w16(gop, 0x112e9c, 0xffff, 0x00f3);
+	mso9385_aud_w16(gop, 0x112ddc, 0xff00, 0xf300);
+
+	/* Ensure CH6 (HwDma_Reader1) -> HDMI-TX/SPDIF-TX path is active & unmuted */
+	mso9385_aud_wb(gop, 0x112c67, 0xff, 0x8f);
+	mso9385_aud_wb(gop, 0x112d0b, 0xff, 0x0c);
+	mso9385_aud_wb(gop, 0x112d0f, 0xff, 0x0c);
+	mso9385_aud_wb(gop, 0x112d8e, 0xff, 0x00);
+	mso9385_aud_wb(gop, 0x112d8f, 0xff, 0x00);
+	mso9385_aud_wb(gop, 0x112d54, 0xff, 0x45);
+	mso9385_aud_wb(gop, 0x112d55, 0xff, 0x05);
+
+	aud->dsp_loaded = true;
+	dev_info(dev, "Audio R2/DSP2 ready at MIU 0x%08x (%u ms)\n",
+		 r2_miu, i * 2);
+}
+
+static void mso9385_audio_hw_init(struct mso9385_gop *gop)
+{
+	struct mso9385_audio *aud = &gop->audio;
+
+	if (!gop->aud_mad_base || !gop->aud_clk_base)
+		return;
+
+	mutex_lock(&aud->init_lock);
+	if (!aud->hw_inited) {
+		mso9385_aud_write_tbl(gop, mso9385_aud_init_seq,
+				      ARRAY_SIZE(mso9385_aud_init_seq));
+		aud->hw_inited = true;
+	}
+	if (!aud->dsp_loaded)
+		mso9385_audio_boot_dsp(gop);
+	mutex_unlock(&aud->init_lock);
+}
+
+static void mso9385_audio_set_rate(struct mso9385_gop *gop, unsigned int rate)
+{
+	u16 pll_div, dma_div;
+
+	switch (rate) {
+	case 32000:
+		pll_div = 10800;	/* 345.6 MHz / 32000 */
+		dma_div = 27000;	/* 864.0 MHz / 32000 */
+		break;
+	case 44100:
+		pll_div = 7837;		/* 345.6 MHz / 44100 */
+		dma_div = 19591;	/* 864.0 MHz / 44100 */
+		break;
+	case 48000:
+	default:
+		pll_div = 7200;		/* 345.6 MHz / 48000 */
+		dma_div = 18000;	/* 864.0 MHz / 48000 */
+		break;
+	}
+
+	/* Program Audio PLL divider (sets HDMI-TX I2S MCLK/BCLK/LRCLK) */
+	mso9385_aud_wb(gop, 0x112c9e, 0xff, pll_div & 0xff);
+	mso9385_aud_wb(gop, 0x112c9f, 0xff, pll_div >> 8);
+	mso9385_aud_wb(gop, 0x112c9c, 0xff, 0x00);
+	mso9385_aud_wb(gop, 0x112c9d, 0xff, 0xc0);
+	mso9385_aud_wb(gop, 0x112ca0, 0xff, pll_div & 0xff);
+	mso9385_aud_wb(gop, 0x112ca1, 0xff, pll_div >> 8);
+	mso9385_aud_wb(gop, 0x112c9c, 0xff, 0x00);
+	mso9385_aud_wb(gop, 0x112c9d, 0xff, 0x80);
+
+	/* Program HwDma_Reader1 sample rate divider */
+	mso9385_aud_wb(gop, 0x112cb0, 0x07, 0x04);
+	mso9385_aud_wb(gop, 0x112ca4, 0x20, 0x20);
+	riu_update_bits(gop->aud_mad_base + AUD_HWDMA1_CFG_OFF, 0, 0x6000, 0);
+	riu_write(gop->aud_mad_base + AUD_HWDMA1_RATE_OFF, 0, dma_div);
+}
+
+static void mso9385_hdmi_audio_apply_tx(struct mso9385_gop *gop,
+					u64 tmds_char_rate)
+{
+	void __iomem *pkt = gop->hdmitx_base + HDMITX_PKT_OFF;
+	void __iomem *hdcp = gop->hdmitx_base + HDMITX_HDCP_OFF;
+	struct mso9385_audio *aud = &gop->audio;
+	unsigned int n = 6144, cts = 0;
+	u16 ch_bits, cs1;
+
+	if (!gop->has_full_hdmitx || !aud->tx_active)
+		return;
+
+	if (!tmds_char_rate)
+		tmds_char_rate = 148500000ULL;
+
+	drm_hdmi_acr_get_n_cts(tmds_char_rate, aud->tx_rate, &n, &cts);
+
+	ch_bits = (aud->tx_channels > 2) ? HDMITX_AUD_CH_8CH : HDMITX_AUD_CH_2CH;
+	riu_update_bits(hdcp, HDMITX_HDCP_CTRL_05,
+			HDMITX_AUD_SRC_MASK | HDMITX_AUD_CH_MASK,
+			HDMITX_AUD_SRC_I2S | ch_bits);
+
+	/* IEC 60958 Channel Status bytes */
+	riu_write(hdcp, HDMITX_HDCP_CS0, (aud->tx_cs0 & BIT(1)) ? 0x0002 : 0x0000);
+	cs1 = ((u16)(aud->tx_cs3 & 0x0f) << 8) | ((aud->tx_channels & 0x0f) << 4);
+	riu_write(hdcp, HDMITX_HDCP_CS1, cs1);
+	riu_write(hdcp, HDMITX_HDCP_CS2, 0x0000);
+
+	/* Program ACR N parameter (hardware measures CTS dynamically) */
+	riu_update_bits(pkt, HDMITX_PKT_CTS_HI, 0x0f00, ((n >> 16) & 0x0f) << 8);
+	riu_write(pkt, HDMITX_PKT_ACR_N_LO, n & 0xffff);
+	riu_update_bits(pkt, HDMITX_PKT_ACR_N2_HI, 0x000f, (n >> 16) & 0x0f);
+	riu_write(pkt, HDMITX_PKT_ACR_N2_LO, n & 0xffff);
+	riu_update_bits(pkt, HDMITX_PKT_AVI_HDR, HDMITX_PKT_ACR_EN, 0);
+	riu_update_bits(pkt, HDMITX_PKT_AVI_HDR, HDMITX_PKT_ACR_EN,
+			HDMITX_PKT_ACR_EN);
+
+	/* Enable HDMITx audio engine (keep FIFO mute state) */
+	riu_update_bits(hdcp, HDMITX_HDCP_CTRL_05, HDMITX_AUD_ON_MASK,
+			aud->tx_muted ? (HDMITX_AUD_ON_VAL | HDMITX_AUD_FIFO_MUTE) :
+					HDMITX_AUD_ON_VAL);
+}
+
+static int mso9385_hdmi_audio_prepare(struct drm_connector *connector,
+				      struct hdmi_codec_daifmt *fmt,
+				      struct hdmi_codec_params *hparms)
+{
+	struct mso9385_gop *gop = conn_to_gop(connector);
+	struct mso9385_audio *aud = &gop->audio;
+	u64 tmds_rate = connector->state ? connector->state->hdmi.tmds_char_rate : 0;
+
+	if (!gop->has_full_hdmitx)
+		return -ENODEV;
+
+	aud->tx_rate = hparms->sample_rate;
+	aud->tx_channels = hparms->channels;
+	aud->tx_cs0 = hparms->iec.status[0];
+	aud->tx_cs3 = hparms->iec.status[3];
+	aud->tx_active = true;
+
+	mso9385_audio_hw_init(gop);
+	mso9385_audio_set_rate(gop, hparms->sample_rate);
+	mso9385_hdmi_audio_apply_tx(gop, tmds_rate);
+
+	return drm_atomic_helper_connector_hdmi_update_audio_infoframe(connector,
+								       &hparms->cea);
+}
+
+static void mso9385_hdmi_audio_shutdown(struct drm_connector *connector)
+{
+	struct mso9385_gop *gop = conn_to_gop(connector);
+	void __iomem *hdcp = gop->hdmitx_base + HDMITX_HDCP_OFF;
+
+	if (!gop->has_full_hdmitx)
+		return;
+
+	gop->audio.tx_active = false;
+	drm_atomic_helper_connector_hdmi_clear_audio_infoframe(connector);
+	riu_update_bits(hdcp, HDMITX_HDCP_CTRL_05,
+			HDMITX_AUD_ON_MASK, HDMITX_AUD_OFF_VAL);
+}
+
+static int mso9385_hdmi_audio_mute_stream(struct drm_connector *connector,
+					  bool enable, int direction)
+{
+	struct mso9385_gop *gop = conn_to_gop(connector);
+	void __iomem *hdcp = gop->hdmitx_base + HDMITX_HDCP_OFF;
+
+	if (!gop->has_full_hdmitx)
+		return 0;
+
+	gop->audio.tx_muted = enable;
+	riu_update_bits(hdcp, HDMITX_HDCP_CTRL_05, HDMITX_AUD_FIFO_MUTE,
+			enable ? HDMITX_AUD_FIFO_MUTE : 0);
+	return 0;
+}
+
+static const struct drm_connector_hdmi_audio_funcs mso9385_hdmi_audio_funcs = {
+	.prepare = mso9385_hdmi_audio_prepare,
+	.shutdown = mso9385_hdmi_audio_shutdown,
+	.mute_stream = mso9385_hdmi_audio_mute_stream,
+};
+
+static const struct snd_pcm_hardware mso9385_audio_pcm_hw = {
+	.info = SNDRV_PCM_INFO_INTERLEAVED |
+		SNDRV_PCM_INFO_MMAP |
+		SNDRV_PCM_INFO_MMAP_VALID |
+		SNDRV_PCM_INFO_BLOCK_TRANSFER,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE,
+	.rates = SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
+		 SNDRV_PCM_RATE_48000,
+	.rate_min = 32000,
+	.rate_max = 48000,
+	.channels_min = 2,
+	.channels_max = 2,
+	.buffer_bytes_max = MSO9385_AUD_DMA_BYTES,
+	.period_bytes_min = 512,
+	.period_bytes_max = 16384,
+	.periods_min = 2,
+	.periods_max = 16,
+};
+
+static enum hrtimer_restart mso9385_audio_timer_cb(struct hrtimer *t)
+{
+	struct mso9385_audio *aud = container_of(t, struct mso9385_audio,
+						 period_timer);
+	struct snd_pcm_substream *substream = READ_ONCE(aud->substream);
+
+	if (!READ_ONCE(aud->running) || !substream)
+		return HRTIMER_NORESTART;
+
+	hrtimer_forward_now(t, aud->period_kt);
+	snd_pcm_period_elapsed(substream);
+
+	return READ_ONCE(aud->running) ? HRTIMER_RESTART : HRTIMER_NORESTART;
+}
+
+static int mso9385_audio_pcm_open(struct snd_soc_component *comp,
+				  struct snd_pcm_substream *substream)
+{
+	struct mso9385_gop *gop = dev_get_drvdata(comp->dev);
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	int ret;
+
+	snd_soc_set_runtime_hwparams(substream, &mso9385_audio_pcm_hw);
+
+	/* Each hardware DMA unit carries 2 stereo frames (16 bytes of S24_LE) */
+	ret = snd_pcm_hw_constraint_step(runtime, 0,
+					 SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 2);
+	if (ret < 0)
+		return ret;
+	ret = snd_pcm_hw_constraint_step(runtime, 0,
+					 SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 2);
+	if (ret < 0)
+		return ret;
+	ret = snd_pcm_hw_constraint_minmax(runtime,
+					   SNDRV_PCM_HW_PARAM_BUFFER_SIZE,
+					   128, MSO9385_AUD_MAX_FRAMES);
+	if (ret < 0)
+		return ret;
+
+	WRITE_ONCE(gop->audio.substream, substream);
+	return 0;
+}
+
+static int mso9385_audio_pcm_close(struct snd_soc_component *comp,
+				   struct snd_pcm_substream *substream)
+{
+	struct mso9385_gop *gop = dev_get_drvdata(comp->dev);
+
+	WRITE_ONCE(gop->audio.running, false);
+	hrtimer_cancel(&gop->audio.period_timer);
+	WRITE_ONCE(gop->audio.substream, NULL);
+	return 0;
+}
+
+static int mso9385_audio_pcm_prepare(struct snd_soc_component *comp,
+				     struct snd_pcm_substream *substream)
+{
+	struct mso9385_gop *gop = dev_get_drvdata(comp->dev);
+	struct mso9385_audio *aud = &gop->audio;
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	void __iomem *dma = gop->aud_mad_base + AUD_HWDMA1_OFF;
+	u16 buf_units = runtime->buffer_size >> 1;
+	dma_addr_t addr = aud->hw_dma_addr;
+	unsigned long flags;
+
+	mso9385_audio_hw_init(gop);
+	mso9385_audio_set_rate(gop, runtime->rate);
+
+	hrtimer_cancel(&aud->period_timer);
+
+	spin_lock_irqsave(&aud->lock, flags);
+	WRITE_ONCE(aud->running, false);
+	aud->appl_ptr = 0;
+	aud->hw_units_pushed = 0;
+	aud->period_kt = ns_to_ktime(div_u64((u64)runtime->period_size * NSEC_PER_SEC,
+					     runtime->rate));
+
+	memset(aud->hw_dma_area, 0, MSO9385_AUD_DMA_BYTES);
+	dma_wmb();
+	mstar_flush_miu_pipe();
+
+	/* Configure HwDma_Reader1 MIU0 ring buffer and reset write pointer */
+	riu_write(dma, HWDMA1_CTRL, HWDMA1_CTRL_CFG);
+	riu_write(dma, HWDMA1_WR_INC, 0);
+	mso9385_aud_wb(gop, 0x112b8e, 0xff, (addr >> 4) & 0xff);
+	riu_write(dma, HWDMA1_BASE_MID, (addr >> 12) & 0xffff);
+	mso9385_aud_wb(gop, 0x112b8f, 0x0f, (addr >> 28) & 0x0f);
+	riu_write(dma, HWDMA1_SIZE, buf_units);
+	riu_write(dma, HWDMA1_OVERRUN, buf_units > 12 ? (buf_units - 12) : 0);
+	riu_write(dma, HWDMA1_UNDERRUN, 18);
+
+	riu_write(dma, HWDMA1_CTRL, HWDMA1_CTRL_RST);
+	udelay(50);
+	riu_write(dma, HWDMA1_CTRL, HWDMA1_CTRL_CFG);
+	spin_unlock_irqrestore(&aud->lock, flags);
+
+	return 0;
+}
+
+static int mso9385_audio_pcm_ack(struct snd_soc_component *comp,
+				 struct snd_pcm_substream *substream)
+{
+	struct mso9385_gop *gop = dev_get_drvdata(comp->dev);
+	struct mso9385_audio *aud = &gop->audio;
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	void __iomem *dma = gop->aud_mad_base + AUD_HWDMA1_OFF;
+	snd_pcm_sframes_t delta;
+	snd_pcm_uframes_t pos, rem, chunk;
+	unsigned long flags;
+
+	if (!runtime->dma_area)
+		return 0;
+
+	spin_lock_irqsave(&aud->lock, flags);
+
+	delta = runtime->control->appl_ptr - aud->appl_ptr;
+	if (delta < 0)
+		delta += runtime->boundary;
+	/* Round down to even frame count (whole 16-byte DMA units) */
+	delta &= ~1L;
+	if (delta <= 0) {
+		spin_unlock_irqrestore(&aud->lock, flags);
+		return 0;
+	}
+
+	pos = aud->appl_ptr % runtime->buffer_size;
+	rem = delta;
+
+	while (rem > 0) {
+		chunk = min_t(snd_pcm_uframes_t, rem,
+			      runtime->buffer_size - pos);
+
+		if (runtime->format == SNDRV_PCM_FORMAT_S24_LE) {
+			memcpy((u8 *)aud->hw_dma_area + pos * 8,
+			       runtime->dma_area + pos * 8,
+			       chunk * 8);
+		} else {
+			/* Expand stereo S16_LE into HwDma 32-bit [0, lo, hi, 0] */
+			const __le16 *src = (const __le16 *)(runtime->dma_area + pos * 4);
+			__le32 *dst = (__le32 *)((u8 *)aud->hw_dma_area + pos * 8);
+			size_t i, n = chunk * 2;
+
+			for (i = 0; i < n; i++)
+				dst[i] = cpu_to_le32((u32)le16_to_cpu(src[i]) << 8);
+		}
+
+		pos += chunk;
+		if (pos >= runtime->buffer_size)
+			pos = 0;
+		rem -= chunk;
+	}
+
+	dma_wmb();
+	mstar_flush_miu_pipe();
+
+	riu_write(dma, HWDMA1_WR_INC, (u16)(delta >> 1));
+	aud->appl_ptr += delta;
+	if (aud->appl_ptr >= runtime->boundary)
+		aud->appl_ptr -= runtime->boundary;
+	aud->hw_units_pushed += (u64)(delta >> 1);
+
+	spin_unlock_irqrestore(&aud->lock, flags);
+	return 0;
+}
+
+static int mso9385_audio_pcm_trigger(struct snd_soc_component *comp,
+				     struct snd_pcm_substream *substream,
+				     int cmd)
+{
+	struct mso9385_gop *gop = dev_get_drvdata(comp->dev);
+	struct mso9385_audio *aud = &gop->audio;
+	void __iomem *dma = gop->aud_mad_base + AUD_HWDMA1_OFF;
+	unsigned long flags;
+
+	spin_lock_irqsave(&aud->lock, flags);
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		riu_write(dma, HWDMA1_CTRL,
+			  HWDMA1_CTRL_CFG | HWDMA1_CTRL_RUN | HWDMA1_CTRL_EN);
+		WRITE_ONCE(aud->running, true);
+		hrtimer_start(&aud->period_timer, aud->period_kt,
+			      HRTIMER_MODE_REL);
+		break;
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+		WRITE_ONCE(aud->running, false);
+		hrtimer_try_to_cancel(&aud->period_timer);
+		riu_write(dma, HWDMA1_CTRL, HWDMA1_CTRL_CFG);
+		riu_write(dma, HWDMA1_WR_INC, 0);
+		break;
+	default:
+		spin_unlock_irqrestore(&aud->lock, flags);
+		return -EINVAL;
+	}
+	spin_unlock_irqrestore(&aud->lock, flags);
+
+	return 0;
+}
+
+static int mso9385_audio_pcm_sync_stop(struct snd_soc_component *comp,
+				       struct snd_pcm_substream *substream)
+{
+	struct mso9385_gop *gop = dev_get_drvdata(comp->dev);
+
+	hrtimer_cancel(&gop->audio.period_timer);
+	return 0;
+}
+
+static snd_pcm_uframes_t
+mso9385_audio_pcm_pointer(struct snd_soc_component *comp,
+			  struct snd_pcm_substream *substream)
+{
+	struct mso9385_gop *gop = dev_get_drvdata(comp->dev);
+	struct mso9385_audio *aud = &gop->audio;
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	void __iomem *dma = gop->aud_mad_base + AUD_HWDMA1_OFF;
+	unsigned long flags;
+	u16 raw_lvl;
+	u64 consumed;
+
+	spin_lock_irqsave(&aud->lock, flags);
+	riu_update_bits(dma, HWDMA1_CTRL,
+			HWDMA1_CTRL_LATCH_LVL, HWDMA1_CTRL_LATCH_LVL);
+	raw_lvl = riu_read(dma, HWDMA1_LEVEL);
+	riu_update_bits(dma, HWDMA1_CTRL, HWDMA1_CTRL_LATCH_LVL, 0);
+
+	consumed = (aud->hw_units_pushed > raw_lvl) ?
+		   (aud->hw_units_pushed - raw_lvl) : 0;
+	spin_unlock_irqrestore(&aud->lock, flags);
+
+	return (snd_pcm_uframes_t)((consumed * 2) % runtime->buffer_size);
+}
+
+static int mso9385_audio_pcm_new(struct snd_soc_component *comp,
+				 struct snd_soc_pcm_runtime *rtd)
+{
+	snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_CONTINUOUS,
+				       NULL, MSO9385_AUD_DMA_BYTES,
+				       MSO9385_AUD_DMA_BYTES);
+	return 0;
+}
+
+static const struct snd_soc_component_driver mso9385_audio_comp_drv = {
+	.name = "mso9385-hdmi-hwdma",
+	.open = mso9385_audio_pcm_open,
+	.close = mso9385_audio_pcm_close,
+	.prepare = mso9385_audio_pcm_prepare,
+	.trigger = mso9385_audio_pcm_trigger,
+	.sync_stop = mso9385_audio_pcm_sync_stop,
+	.pointer = mso9385_audio_pcm_pointer,
+	.ack = mso9385_audio_pcm_ack,
+	.pcm_construct = mso9385_audio_pcm_new,
+};
+
+static struct snd_soc_dai_driver mso9385_audio_cpu_dai_drv = {
+	.name = "mso9385-hdmi-hwdma",
+	.playback = {
+		.stream_name = "HDMI Playback",
+		.channels_min = 2,
+		.channels_max = 2,
+		.rates = SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
+			 SNDRV_PCM_RATE_48000,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE,
+	},
+};
+
+static int mso9385_hdmi_audio_card_probe(struct platform_device *pdev)
+{
+	struct mso9385_gop *gop = dev_get_drvdata(pdev->dev.parent);
+	struct mso9385_audio *aud = &gop->audio;
+	struct snd_soc_dai_link *link = &aud->dai_link;
+	struct snd_soc_card *card = &aud->card;
+
+	memset(card, 0, sizeof(*card));
+	memset(link, 0, sizeof(*link));
+
+	aud->cpu.name = dev_name(pdev->dev.parent);
+	aud->cpu.dai_name = mso9385_audio_cpu_dai_drv.name;
+	aud->platform.name = dev_name(pdev->dev.parent);
+	aud->codec.name = dev_name(&gop->connector.hdmi_audio.codec_pdev->dev);
+	aud->codec.dai_name = "i2s-hifi";
+
+	link->name = "MSO9385 HDMI";
+	link->stream_name = "HDMI PCM";
+	link->cpus = &aud->cpu;
+	link->num_cpus = 1;
+	link->codecs = &aud->codec;
+	link->num_codecs = 1;
+	link->platforms = &aud->platform;
+	link->num_platforms = 1;
+	link->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+			SND_SOC_DAIFMT_CBC_CFC;
+
+	card->name = "mso9385-hdmi";
+	card->driver_name = "mso9385-hdmi";
+	card->long_name = "MStar MSO9385 HDMI Audio";
+	card->dev = &pdev->dev;
+	card->owner = THIS_MODULE;
+	card->dai_link = link;
+	card->num_links = 1;
+	snd_soc_card_set_drvdata(card, gop);
+
+	return devm_snd_soc_register_card(&pdev->dev, card);
+}
+
+static struct platform_driver mso9385_hdmi_audio_card_driver = {
+	.probe = mso9385_hdmi_audio_card_probe,
+	.driver = {
+		.name = "mso9385-hdmi-audio",
+	},
+};
+
+static void mso9385_audio_fini(void *data)
+{
+	struct mso9385_gop *gop = data;
+	struct mso9385_audio *aud = &gop->audio;
+
+	hrtimer_cancel(&aud->period_timer);
+	if (aud->card_pdev) {
+		platform_device_unregister(aud->card_pdev);
+		aud->card_pdev = NULL;
+	}
+	mso9385_audio_halt_dsp(gop);
+	if (aud->dsp_dma_area && !aud->dsp_from_rmem) {
+		dma_free_coherent(gop->drm.dev, MSO9385_AUD_DSP_POOL_BYTES,
+				  aud->dsp_dma_area, aud->dsp_dma_addr);
+		aud->dsp_dma_area = NULL;
+	}
+}
+
+static int mso9385_audio_init(struct mso9385_gop *gop, struct device *dev)
+{
+	struct mso9385_audio *aud = &gop->audio;
+	int ret;
+
+	if (!gop->has_full_hdmitx || !gop->aud_mad_base || !gop->aud_clk_base)
+		return 0;
+
+	mutex_init(&aud->init_lock);
+	spin_lock_init(&aud->lock);
+	hrtimer_setup(&aud->period_timer, mso9385_audio_timer_cb,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+
+	aud->hw_dma_area = dmam_alloc_coherent(dev, MSO9385_AUD_DMA_BYTES,
+					       &aud->hw_dma_addr, GFP_KERNEL);
+	if (!aud->hw_dma_area)
+		return -ENOMEM;
+
+	ret = drm_connector_hdmi_audio_init(&gop->connector, dev,
+					    &mso9385_hdmi_audio_funcs,
+					    2,
+					    SNDRV_PCM_FMTBIT_S16_LE |
+					    SNDRV_PCM_FMTBIT_S24_LE,
+					    false, -1);
+	if (ret) {
+		dev_warn(dev, "HDMI audio codec init failed: %d\n", ret);
+		return 0;
+	}
+
+	ret = devm_snd_soc_register_component(dev, &mso9385_audio_comp_drv,
+					      &mso9385_audio_cpu_dai_drv, 1);
+	if (ret) {
+		dev_warn(dev, "HDMI audio CPU DAI registration failed: %d\n", ret);
+		return 0;
+	}
+
+	/*
+	 * Register a child platform device so the driver core can defer card
+	 * binding until hdmi-audio-codec probes, without deferring DRM/fbcon.
+	 */
+	aud->card_pdev = platform_device_register_resndata(dev,
+							   "mso9385-hdmi-audio",
+							   PLATFORM_DEVID_NONE,
+							   NULL, 0, NULL, 0);
+	if (IS_ERR(aud->card_pdev)) {
+		dev_warn(dev, "HDMI audio card device failed: %ld\n",
+			 PTR_ERR(aud->card_pdev));
+		aud->card_pdev = NULL;
+		return 0;
+	}
+
+	return devm_add_action_or_reset(dev, mso9385_audio_fini, gop);
+}
+
+static int mso9385_audio_driver_register(void)
+{
+	return platform_driver_register(&mso9385_hdmi_audio_card_driver);
+}
+
+static void mso9385_audio_driver_unregister(void)
+{
+	platform_driver_unregister(&mso9385_hdmi_audio_card_driver);
+}
+
+#else /* !CONFIG_SND_SOC */
+
+static void mso9385_audio_halt_dsp(struct mso9385_gop *gop)
+{
+}
+
+static void mso9385_hdmi_audio_apply_tx(struct mso9385_gop *gop,
+					u64 tmds_char_rate)
+{
+}
+
+static int mso9385_audio_init(struct mso9385_gop *gop, struct device *dev)
+{
+	return 0;
+}
+
+static int mso9385_audio_driver_register(void)
+{
+	return 0;
+}
+
+static void mso9385_audio_driver_unregister(void)
+{
+}
+
+#endif /* CONFIG_SND_SOC */
+
 static const struct drm_connector_helper_funcs mso9385_hdmi_connector_hfuncs = {
 	.detect_ctx = mso9385_hdmi_detect,
 	.atomic_check = mso9385_hdmi_atomic_check,
@@ -3188,6 +4334,14 @@ static int mso9385_gop_probe(struct platform_device *pdev)
 	gop->hdmitx_hdr_base = mso9385_gop_ioremap_name(pdev, "hdmitx-hdr", true);
 	if (IS_ERR(gop->hdmitx_hdr_base))
 		return PTR_ERR(gop->hdmitx_hdr_base);
+
+	gop->aud_mad_base = mso9385_gop_ioremap_name(pdev, "aud-mad", true);
+	if (IS_ERR(gop->aud_mad_base))
+		return PTR_ERR(gop->aud_mad_base);
+
+	gop->aud_clk_base = mso9385_gop_ioremap_name(pdev, "aud-clk", true);
+	if (IS_ERR(gop->aud_clk_base))
+		return PTR_ERR(gop->aud_clk_base);
 
 	gop->has_full_hdmitx = (gop->clk2_base && gop->lpll_base &&
 				gop->chiptop_base && gop->dac_div_base &&
@@ -3395,6 +4549,10 @@ static int mso9385_gop_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, gop);
 
+	ret = mso9385_audio_init(gop, dev);
+	if (ret)
+		goto err_poll;
+
 	ret = drm_dev_register(drm, 0);
 	if (ret)
 		goto err_poll;
@@ -3434,6 +4592,7 @@ static void mso9385_gop_shutdown(struct platform_device *pdev)
 		disable_irq(gop->hpd_irq);
 	cancel_delayed_work_sync(&gop->hpd_work);
 	drm_atomic_helper_shutdown(&gop->drm);
+	mso9385_audio_halt_dsp(gop);
 	cancel_work_sync(&gop->link_bad_work);
 }
 
@@ -3456,6 +4615,10 @@ static int mso9385_gop_suspend(struct device *dev)
 		return ret;
 	}
 
+#if IS_ENABLED(CONFIG_SND_SOC)
+	mso9385_audio_halt_dsp(gop);
+	gop->audio.hw_inited = false;
+#endif
 	return 0;
 }
 
@@ -3502,19 +4665,35 @@ static struct platform_driver mso9385_gop_platform_driver = {
 
 static int __init mso9385_gop_driver_init(void)
 {
+	int ret;
+
 	if (drm_firmware_drivers_only())
 		return -ENODEV;
 
-	return platform_driver_register(&mso9385_gop_platform_driver);
+	ret = mso9385_audio_driver_register();
+	if (ret)
+		return ret;
+
+	ret = platform_driver_register(&mso9385_gop_platform_driver);
+	if (ret) {
+		mso9385_audio_driver_unregister();
+		return ret;
+	}
+
+	return 0;
 }
 
 static void __exit mso9385_gop_driver_exit(void)
 {
 	platform_driver_unregister(&mso9385_gop_platform_driver);
+	mso9385_audio_driver_unregister();
 }
 
 module_init(mso9385_gop_driver_init);
 module_exit(mso9385_gop_driver_exit);
 
+#if IS_ENABLED(CONFIG_SND_SOC)
+MODULE_FIRMWARE(MSO9385_AUD_DSP_FW_NAME);
+#endif
 MODULE_DESCRIPTION("MStar MSO9385 Multi-Plane GOP + HDMI 2.0b DRM driver");
 MODULE_LICENSE("GPL");

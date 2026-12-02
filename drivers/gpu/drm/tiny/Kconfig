@@ -79,6 +79,7 @@ config DRM_MSTAR_MSO9385_GOP
 	select DRM_KMS_HELPER
 	select I2C
 	select I2C_ALGOBIT
+	select SND_SOC_HDMI_CODEC if SND_SOC
 	help
 	  Choose this option if you have an MStar / MediaTek MSO9385 (C2P)
 	  SoC and want DRM/KMS support with multi-plane GOP0..GOP3 hardware
@@ -86,7 +87,7 @@ config DRM_MSTAR_MSO9385_GOP
 	  underlay (MVOP/XC FBL), dynamic HDMI 2.0b modesetting (480i/576i/
 	  1080i interlaced and 480p through 4K60 4:4:4 / 4:2:0), DDC EDID/
 	  SCDC, HPD detection, RGB/YCbCr CSC, AVI/VSIF/SPD/Audio/HDR DRM
-	  InfoFrames, and CEC notifier integration.
+	  InfoFrames, HDMI audio (HwDma PCM), and CEC notifier integration.
 
 	  If M is selected the module will be called mso9385-gop.
 
