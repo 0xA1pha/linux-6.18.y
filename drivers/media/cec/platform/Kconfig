@@ -52,6 +52,17 @@ config CEC_GPIO
 	  The CEC bus is present in the HDMI connector and enables communication
 	  between compatible devices.
 
+config CEC_MSTAR_MSO9385
+	tristate "MStar MSO9385 HDMI CEC driver"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	depends on OF
+	select CEC_CORE
+	select CEC_NOTIFIER
+	help
+	  This is a driver for the MStar / MediaTek MSO9385 (C2P) integrated
+	  HDMI CEC controller. It uses the generic Linux CEC framework and
+	  integrates with the MSO9385 HDMI DRM driver via cec-notifier.
+
 config CEC_SAMSUNG_S5P
 	tristate "Samsung S5P CEC driver"
 	depends on ARCH_EXYNOS || COMPILE_TEST
