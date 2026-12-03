@@ -236,6 +236,9 @@ enum v4l2_colorfx {
 /* The base for the MStar MSO9385 GE controls. Reserve 16 IDs. */
 #define V4L2_CID_USER_MSO9385_GE_BASE		(V4L2_CID_USER_BASE + 0x1230)
 
+/* The base for the MStar MSO9385 DIP controls. Reserve 16 IDs. */
+#define V4L2_CID_USER_MSO9385_DIP_BASE		(V4L2_CID_USER_BASE + 0x1240)
+
 /* MPEG-class control IDs */
 /* The MPEG controls are applicable to all codec controls
  * and the 'MPEG' part of the define is historical */
