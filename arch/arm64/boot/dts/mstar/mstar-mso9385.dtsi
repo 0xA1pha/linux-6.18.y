@@ -473,6 +473,20 @@
 				status = "disabled";
 			};
 
+			mhe: video-encoder@1f223600 {
+				compatible = "mstar,mso9385-mhe";
+				reg = <0x0 0x1f223600 0x0 0x200>,
+				      <0x0 0x1f223800 0x0 0x200>,
+				      <0x0 0x1f223a00 0x0 0x200>,
+				      <0x0 0x1f2017ac 0x0 0x4>,
+				      <0x0 0x1f2e3000 0x0 0x100>,
+				      <0x0 0x1f203c94 0x0 0x4>;
+				reg-names = "hev", "mhe", "hev1", "clkgen", "venc", "pws";
+				interrupt-parent = <&intc_irq1>;
+				interrupts = <GIC_SPI 0x15 IRQ_TYPE_LEVEL_HIGH>;
+				status = "disabled";
+			};
+
 			gop: display@1f240400 {
 				compatible = "mstar,mso9385-gop";
 				reg = <0x0 0x1f240400 0x0 0x1e00>,

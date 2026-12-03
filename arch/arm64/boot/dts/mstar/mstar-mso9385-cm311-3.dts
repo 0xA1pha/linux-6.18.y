@@ -278,3 +278,8 @@
 	memory-region = <&venc_dma>;
 	status = "okay";
 };
+
+&mhe {
+	memory-region = <&venc_dma>;
+	status = "okay";
+};
