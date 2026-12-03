@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_MSTAR_MSO9385_GE
+	tristate "MStar MSO9385 GE 2D accelerator"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV && OF
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	  Enable the MStar MSO9385 GE hardware BitBlt V4L2 mem2mem driver.
+
+config VIDEO_MSTAR_MSO9385_NJPD
+	tristate "MStar MSO9385 NJPD JPEG decoder"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV && OF
+	select VIDEOBUF2_DMA_CONTIG
+	select VIDEOBUF2_VMALLOC
+	select V4L2_MEM2MEM_DEV
+	select V4L2_JPEG_HELPER
+	help
+	  Enable the MStar MSO9385 baseline JPEG hardware decoder.
+
+config VIDEO_MSTAR_MSO9385_GPD
+	tristate "MStar MSO9385 GPD PNG decoder"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV && OF
+	select DMA_SHARED_BUFFER
+	select CRC32
+	select VIDEOBUF2_DMA_CONTIG
+	select VIDEOBUF2_VMALLOC
+	select V4L2_MEM2MEM_DEV
+	help
+	  Enable the MStar MSO9385 PNG hardware decoder.

@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/mstar,mso9385-image.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MStar MSO9385 image accelerators
+
+maintainers:
+  - hiper25 <whydonit@gmail.com>
+
+description: |
+  GE is a 2D blitter. NJPD decodes JPEG and GPD decodes PNG. All three
+  use MIU bus addresses. Boards with restricted MIU access provide
+  a reserved DMA pool for each engine.
+
+properties:
+  compatible:
+    enum:
+      - mstar,mso9385-ge
+      - mstar,mso9385-gpd
+      - mstar,mso9385-njpd
+
+  reg:
+    minItems: 2
+    maxItems: 6
+
+  reg-names:
+    minItems: 2
+    maxItems: 6
+
+  interrupts:
+    maxItems: 1
+
+  memory-region:
+    maxItems: 1
+    description: Dedicated shared DMA pool accessible by the engine.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: mstar,mso9385-ge
+    then:
+      properties:
+        reg:
+          items:
+            - description: GE register bank
+            - description: GE clock gate
+        reg-names:
+          items:
+            - const: ge
+            - const: clk
+        interrupts: false
+
+  - if:
+      properties:
+        compatible:
+          const: mstar,mso9385-gpd
+    then:
+      properties:
+        reg:
+          items:
+            - description: GPD register bank
+            - description: GPD clock gate
+            - description: MIU client select register
+            - description: MIU0 client mask register
+            - description: MIU1 client mask register
+        reg-names:
+          items:
+            - const: gpd
+            - const: clk
+            - const: miu-select
+            - const: miu0-mask
+            - const: miu1-mask
+      required:
+        - interrupts
+
+  - if:
+      properties:
+        compatible:
+          const: mstar,mso9385-njpd
+    then:
+      properties:
+        reg:
+          items:
+            - description: Primary NJPD register bank
+            - description: NJPD clock gate
+            - description: MIU client select register
+            - description: NJPD MIU control register
+            - description: MIU0 client mask register
+            - description: MIU1 client mask register
+        reg-names:
+          items:
+            - const: njpd
+            - const: clk
+            - const: miu-client-select
+            - const: miu-select
+            - const: miu0-mask
+            - const: miu1-mask
+      required:
+        - interrupts
+
+additionalProperties: false

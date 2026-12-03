@@ -396,6 +396,42 @@
 			 */
 			dma-ranges = <0x0 0x00000000  0x0 0x20000000  0x0 0x80000000>;
 
+			ge: blitter@1f205000 {
+				compatible = "mstar,mso9385-ge";
+				reg = <0x0 0x1f205000 0x0 0x1000>,
+				      <0x0 0x1f201720 0x0 0x4>;
+				reg-names = "ge", "clk";
+				status = "disabled";
+			};
+
+			njpd: jpeg-decoder@1f246400 {
+				compatible = "mstar,mso9385-njpd";
+				reg = <0x0 0x1f246400 0x0 0x200>,
+				      <0x0 0x1f201444 0x0 0x4>,
+				      <0x0 0x1f203d08 0x0 0x4>,
+				      <0x0 0x1f200de8 0x0 0x4>,
+				      <0x0 0x1f200d0c 0x0 0x4>,
+				      <0x0 0x1f20250c 0x0 0x4>;
+				reg-names = "njpd", "clk", "miu-client-select", "miu-select",
+					    "miu0-mask", "miu1-mask";
+				interrupt-parent = <&intc_irq0>;
+				interrupts = <GIC_SPI 0x2d IRQ_TYPE_LEVEL_HIGH>;
+				status = "disabled";
+			};
+
+			gpd: image-decoder@1f221c00 {
+				compatible = "mstar,mso9385-gpd";
+				reg = <0x0 0x1f221c00 0x0 0x400>,
+				      <0x0 0x1f2016f8 0x0 0x4>,
+				      <0x0 0x1f203d08 0x0 0x4>,
+				      <0x0 0x1f200d0c 0x0 0x4>,
+				      <0x0 0x1f20250c 0x0 0x4>;
+				reg-names = "gpd", "clk", "miu-select", "miu0-mask", "miu1-mask";
+				interrupt-parent = <&intc_irq0>;
+				interrupts = <GIC_SPI 0x39 IRQ_TYPE_LEVEL_HIGH>;
+				status = "disabled";
+			};
+
 			gop: display@1f240400 {
 				compatible = "mstar,mso9385-gop";
 				reg = <0x0 0x1f240400 0x0 0x1e00>,

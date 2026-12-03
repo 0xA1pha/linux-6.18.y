@@ -52,6 +52,25 @@
 			reg = <0x0 0x5b158000 0x0 0x01000000>;
 			no-map;
 		};
+
+		/* Image DMA uses the MIU0 gap between LX_MEM and LX_MEM2. */
+		ge_dma: dma-pool@5c200000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0 0x5c200000 0x0 0x01000000>;
+			no-map;
+		};
+
+		njpd_dma: dma-pool@5d200000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0 0x5d200000 0x0 0x01000000>;
+			no-map;
+		};
+
+		gpd_dma: dma-pool@5e200000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0 0x5e200000 0x0 0x01000000>;
+			no-map;
+		};
 	};
 
 	/*
@@ -178,5 +197,20 @@
 
 &gpu {
 	mali-supply = <&reg_vdd_core>;
+	status = "okay";
+};
+
+&ge {
+	memory-region = <&ge_dma>;
+	status = "okay";
+};
+
+&njpd {
+	memory-region = <&njpd_dma>;
+	status = "okay";
+};
+
+&gpd {
+	memory-region = <&gpd_dma>;
 	status = "okay";
 };
