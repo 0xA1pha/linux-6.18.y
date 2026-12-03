@@ -614,9 +614,9 @@
 #define AUD_HWDMA1_RATE_OFF	0x0640	/* 0x1f225840 = 112c[0x10] rate div */
 #define AUD_HWDMA1_CFG_OFF	0x0760	/* 0x1f225960 = 112c[0x58] rate shift */
 
-/* 64 KiB DMA ring = 4096 16-byte units = 8192 stereo S24_LE frames */
-#define MSO9385_AUD_DMA_BYTES		65536
-#define MSO9385_AUD_MAX_FRAMES		(MSO9385_AUD_DMA_BYTES / 8)
+/* 256 KiB DMA ring = 16384 16-byte units = 8192 8ch (32 B/frame) frames */
+#define MSO9385_AUD_DMA_BYTES		262144
+#define MSO9385_AUD_MAX_FRAMES		(MSO9385_AUD_DMA_BYTES / 32)
 
 /* Audio R2 + SE-DSP (DSP2) coprocessor firmware layout (16 MiB MIU0 pool) */
 #define MSO9385_AUD_DSP_FW_NAME		"mstar/aucode_adec_r2.bin"
@@ -701,6 +701,7 @@ struct mso9385_audio {
 
 	bool tx_active;
 	bool tx_muted;
+	bool tx_nonpcm;
 	unsigned int tx_rate;
 	unsigned int tx_channels;
 	u8 tx_cs0;
@@ -3559,10 +3560,20 @@ static void mso9385_audio_hw_init(struct mso9385_gop *gop)
 	mutex_unlock(&aud->init_lock);
 }
 
-static void mso9385_audio_set_rate(struct mso9385_gop *gop, unsigned int rate)
+static int mso9385_audio_set_rate(struct mso9385_gop *gop, unsigned int rate,
+				  unsigned int channels)
 {
 	u16 pll_div, dma_div;
+	unsigned int pairs;
 
+	/*
+	 * Audio PLL (345.6 MHz) and HwDma_Reader1 (864.0 MHz) dividers:
+	 * 32/44.1/48 kHz match HAL_AUDIO_PCM_HwDma_Reader1_Apply_Setting, and
+	 * 88.2/96/176.4/192 kHz extend the same integer-floor ratios.
+	 * HwDma_Reader1 clocks out one stereo pair (8 B) per dma_div tick, so
+	 * multi-channel LPCM scales dma_div down by channels/2 to keep exact
+	 * frame pacing.
+	 */
 	switch (rate) {
 	case 32000:
 		pll_div = 10800;	/* 345.6 MHz / 32000 */
@@ -3573,11 +3584,31 @@ static void mso9385_audio_set_rate(struct mso9385_gop *gop, unsigned int rate)
 		dma_div = 19591;	/* 864.0 MHz / 44100 */
 		break;
 	case 48000:
-	default:
 		pll_div = 7200;		/* 345.6 MHz / 48000 */
 		dma_div = 18000;	/* 864.0 MHz / 48000 */
 		break;
+	case 88200:
+		pll_div = 3918;		/* 345.6 MHz / 88200 */
+		dma_div = 9795;		/* 864.0 MHz / 88200 */
+		break;
+	case 96000:
+		pll_div = 3600;		/* 345.6 MHz / 96000 */
+		dma_div = 9000;		/* 864.0 MHz / 96000 */
+		break;
+	case 176400:
+		pll_div = 1959;		/* 345.6 MHz / 176400 */
+		dma_div = 4897;		/* 864.0 MHz / 176400 */
+		break;
+	case 192000:
+		pll_div = 1800;		/* 345.6 MHz / 192000 */
+		dma_div = 4500;		/* 864.0 MHz / 192000 */
+		break;
+	default:
+		return -EINVAL;
 	}
+
+	pairs = max(channels >> 1, 1U);
+	dma_div = max_t(u16, dma_div / pairs, 1);
 
 	/* Program Audio PLL divider (sets HDMI-TX I2S MCLK/BCLK/LRCLK) */
 	mso9385_aud_wb(gop, 0x112c9e, 0xff, pll_div & 0xff);
@@ -3594,6 +3625,38 @@ static void mso9385_audio_set_rate(struct mso9385_gop *gop, unsigned int rate)
 	mso9385_aud_wb(gop, 0x112ca4, 0x20, 0x20);
 	riu_update_bits(gop->aud_mad_base + AUD_HWDMA1_CFG_OFF, 0, 0x6000, 0);
 	riu_write(gop->aud_mad_base + AUD_HWDMA1_RATE_OFF, 0, dma_div);
+
+	return 0;
+}
+
+/*
+ * Toggle IEC-61937 Non-PCM bitstream passthrough mode on Audio R2 SHM
+ * (HAL_DEC_R2_Set_SHM_PARAM 0x4a: 1=PCM, 2=Non-PCM) and the DSP2/HDMI-TX
+ * bypass registers (HAL_AUDIO_HDMI_TX_SetMode + HAL_AUDIO_HDMI_Tx_SetNonPCM).
+ */
+static void mso9385_audio_set_nonpcm(struct mso9385_gop *gop, bool nonpcm)
+{
+	struct mso9385_audio *aud = &gop->audio;
+
+	if (!gop->aud_mad_base || !gop->aud_clk_base)
+		return;
+
+	if (aud->dsp_dma_area) {
+		u8 *shm = (u8 *)aud->dsp_dma_area + MSO9385_AUD_R2_SHM_OFF;
+		__le32 mode = cpu_to_le32(nonpcm ? 2 : 1);
+
+		*(__le32 *)(shm + 0x480 + 0x40) = mode;
+		*(__le32 *)(shm + 0x710 + 0x40) = mode;
+		dma_wmb();
+		mstar_flush_miu_pipe();
+	}
+
+	if (nonpcm)
+		mso9385_aud_wb(gop, 0x112d8e, 0x0c, 0x00);
+
+	mso9385_aud_wb(gop, 0x112d8f, BIT(5), nonpcm ? BIT(5) : 0);
+	mso9385_aud_wb(gop, 0x112c48, BIT(7), nonpcm ? BIT(7) : 0);
+	mso9385_aud_wb(gop, 0x112cb1, BIT(2), nonpcm ? BIT(2) : 0);
 }
 
 static void mso9385_hdmi_audio_apply_tx(struct mso9385_gop *gop,
@@ -3619,7 +3682,8 @@ static void mso9385_hdmi_audio_apply_tx(struct mso9385_gop *gop,
 			HDMITX_AUD_SRC_I2S | ch_bits);
 
 	/* IEC 60958 Channel Status bytes */
-	riu_write(hdcp, HDMITX_HDCP_CS0, (aud->tx_cs0 & BIT(1)) ? 0x0002 : 0x0000);
+	riu_write(hdcp, HDMITX_HDCP_CS0,
+		  (aud->tx_nonpcm || (aud->tx_cs0 & BIT(1))) ? 0x0002 : 0x0000);
 	cs1 = ((u16)(aud->tx_cs3 & 0x0f) << 8) | ((aud->tx_channels & 0x0f) << 4);
 	riu_write(hdcp, HDMITX_HDCP_CS1, cs1);
 	riu_write(hdcp, HDMITX_HDCP_CS2, 0x0000);
@@ -3646,18 +3710,26 @@ static int mso9385_hdmi_audio_prepare(struct drm_connector *connector,
 	struct mso9385_gop *gop = conn_to_gop(connector);
 	struct mso9385_audio *aud = &gop->audio;
 	u64 tmds_rate = connector->state ? connector->state->hdmi.tmds_char_rate : 0;
+	bool nonpcm;
+	int ret;
 
 	if (!gop->has_full_hdmitx)
 		return -ENODEV;
 
+	nonpcm = (fmt && fmt->bit_fmt == SNDRV_PCM_FORMAT_IEC958_SUBFRAME_LE) ||
+		 (hparms->iec.status[0] & BIT(1));
 	aud->tx_rate = hparms->sample_rate;
 	aud->tx_channels = hparms->channels;
 	aud->tx_cs0 = hparms->iec.status[0];
 	aud->tx_cs3 = hparms->iec.status[3];
+	aud->tx_nonpcm = nonpcm;
 	aud->tx_active = true;
 
 	mso9385_audio_hw_init(gop);
-	mso9385_audio_set_rate(gop, hparms->sample_rate);
+	ret = mso9385_audio_set_rate(gop, hparms->sample_rate, hparms->channels);
+	if (ret)
+		return ret;
+	mso9385_audio_set_nonpcm(gop, nonpcm);
 	mso9385_hdmi_audio_apply_tx(gop, tmds_rate);
 
 	return drm_atomic_helper_connector_hdmi_update_audio_infoframe(connector,
@@ -3672,6 +3744,8 @@ static void mso9385_hdmi_audio_shutdown(struct drm_connector *connector)
 	if (!gop->has_full_hdmitx)
 		return;
 
+	mso9385_audio_set_nonpcm(gop, false);
+	gop->audio.tx_nonpcm = false;
 	gop->audio.tx_active = false;
 	drm_atomic_helper_connector_hdmi_clear_audio_infoframe(connector);
 	riu_update_bits(hdcp, HDMITX_HDCP_CTRL_05,
@@ -3699,21 +3773,31 @@ static const struct drm_connector_hdmi_audio_funcs mso9385_hdmi_audio_funcs = {
 	.mute_stream = mso9385_hdmi_audio_mute_stream,
 };
 
+static const unsigned int mso9385_audio_channels[] = { 2, 4, 6, 8 };
+
+static const struct snd_pcm_hw_constraint_list mso9385_audio_ch_list = {
+	.count = ARRAY_SIZE(mso9385_audio_channels),
+	.list = mso9385_audio_channels,
+};
+
 static const struct snd_pcm_hardware mso9385_audio_pcm_hw = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED |
 		SNDRV_PCM_INFO_MMAP |
 		SNDRV_PCM_INFO_MMAP_VALID |
 		SNDRV_PCM_INFO_BLOCK_TRANSFER,
-	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
+		   SNDRV_PCM_FMTBIT_IEC958_SUBFRAME_LE,
 	.rates = SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
-		 SNDRV_PCM_RATE_48000,
+		 SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_88200 |
+		 SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_176400 |
+		 SNDRV_PCM_RATE_192000,
 	.rate_min = 32000,
-	.rate_max = 48000,
+	.rate_max = 192000,
 	.channels_min = 2,
-	.channels_max = 2,
+	.channels_max = 8,
 	.buffer_bytes_max = MSO9385_AUD_DMA_BYTES,
 	.period_bytes_min = 512,
-	.period_bytes_max = 16384,
+	.period_bytes_max = 65536,
 	.periods_min = 2,
 	.periods_max = 16,
 };
@@ -3742,7 +3826,12 @@ static int mso9385_audio_pcm_open(struct snd_soc_component *comp,
 
 	snd_soc_set_runtime_hwparams(substream, &mso9385_audio_pcm_hw);
 
-	/* Each hardware DMA unit carries 2 stereo frames (16 bytes of S24_LE) */
+	/* Even channel counts + even frame counts guarantee whole 16-byte DMA units */
+	ret = snd_pcm_hw_constraint_list(runtime, 0,
+					 SNDRV_PCM_HW_PARAM_CHANNELS,
+					 &mso9385_audio_ch_list);
+	if (ret < 0)
+		return ret;
 	ret = snd_pcm_hw_constraint_step(runtime, 0,
 					 SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 2);
 	if (ret < 0)
@@ -3768,6 +3857,8 @@ static int mso9385_audio_pcm_close(struct snd_soc_component *comp,
 
 	WRITE_ONCE(gop->audio.running, false);
 	hrtimer_cancel(&gop->audio.period_timer);
+	gop->audio.tx_nonpcm = false;
+	mso9385_audio_set_nonpcm(gop, false);
 	WRITE_ONCE(gop->audio.substream, NULL);
 	return 0;
 }
@@ -3779,12 +3870,25 @@ static int mso9385_audio_pcm_prepare(struct snd_soc_component *comp,
 	struct mso9385_audio *aud = &gop->audio;
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	void __iomem *dma = gop->aud_mad_base + AUD_HWDMA1_OFF;
-	u16 buf_units = runtime->buffer_size >> 1;
+	u64 ring_bytes = (u64)runtime->buffer_size * runtime->channels * 4;
 	dma_addr_t addr = aud->hw_dma_addr;
+	u16 buf_units;
 	unsigned long flags;
+	int ret;
+
+	if (ring_bytes > MSO9385_AUD_DMA_BYTES || (ring_bytes & 0xf))
+		return -EINVAL;
+	buf_units = ring_bytes >> 4;
 
 	mso9385_audio_hw_init(gop);
-	mso9385_audio_set_rate(gop, runtime->rate);
+	ret = mso9385_audio_set_rate(gop, runtime->rate, runtime->channels);
+	if (ret)
+		return ret;
+
+	/* Preserve Non-PCM flag set by hdmi_audio_prepare (e.g. S16_LE + AES0=0x06) */
+	if (runtime->format == SNDRV_PCM_FORMAT_IEC958_SUBFRAME_LE)
+		aud->tx_nonpcm = true;
+	mso9385_audio_set_nonpcm(gop, aud->tx_nonpcm);
 
 	hrtimer_cancel(&aud->period_timer);
 
@@ -3795,7 +3899,7 @@ static int mso9385_audio_pcm_prepare(struct snd_soc_component *comp,
 	aud->period_kt = ns_to_ktime(div_u64((u64)runtime->period_size * NSEC_PER_SEC,
 					     runtime->rate));
 
-	memset(aud->hw_dma_area, 0, MSO9385_AUD_DMA_BYTES);
+	memset(aud->hw_dma_area, 0, ring_bytes);
 	dma_wmb();
 	mstar_flush_miu_pipe();
 
@@ -3824,8 +3928,11 @@ static int mso9385_audio_pcm_ack(struct snd_soc_component *comp,
 	struct mso9385_audio *aud = &gop->audio;
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	void __iomem *dma = gop->aud_mad_base + AUD_HWDMA1_OFF;
+	unsigned int channels = runtime->channels;
+	size_t frame_bytes = channels * 4;
 	snd_pcm_sframes_t delta;
 	snd_pcm_uframes_t pos, rem, chunk;
+	u64 units;
 	unsigned long flags;
 
 	if (!runtime->dma_area)
@@ -3836,7 +3943,7 @@ static int mso9385_audio_pcm_ack(struct snd_soc_component *comp,
 	delta = runtime->control->appl_ptr - aud->appl_ptr;
 	if (delta < 0)
 		delta += runtime->boundary;
-	/* Round down to even frame count (whole 16-byte DMA units) */
+	/* Round down to even frame count (whole 16-byte DMA units for even ch) */
 	delta &= ~1L;
 	if (delta <= 0) {
 		spin_unlock_irqrestore(&aud->lock, flags);
@@ -3850,15 +3957,18 @@ static int mso9385_audio_pcm_ack(struct snd_soc_component *comp,
 		chunk = min_t(snd_pcm_uframes_t, rem,
 			      runtime->buffer_size - pos);
 
-		if (runtime->format == SNDRV_PCM_FORMAT_S24_LE) {
-			memcpy((u8 *)aud->hw_dma_area + pos * 8,
-			       runtime->dma_area + pos * 8,
-			       chunk * 8);
+		if (runtime->format == SNDRV_PCM_FORMAT_S24_LE ||
+		    runtime->format == SNDRV_PCM_FORMAT_IEC958_SUBFRAME_LE) {
+			memcpy((u8 *)aud->hw_dma_area + pos * frame_bytes,
+			       runtime->dma_area + pos * frame_bytes,
+			       chunk * frame_bytes);
 		} else {
-			/* Expand stereo S16_LE into HwDma 32-bit [0, lo, hi, 0] */
-			const __le16 *src = (const __le16 *)(runtime->dma_area + pos * 4);
-			__le32 *dst = (__le32 *)((u8 *)aud->hw_dma_area + pos * 8);
-			size_t i, n = chunk * 2;
+			/* Expand S16_LE samples into HwDma 32-bit [0, lo, hi, 0] slots */
+			const __le16 *src = (const __le16 *)
+				(runtime->dma_area + pos * channels * sizeof(*src));
+			__le32 *dst = (__le32 *)
+				((u8 *)aud->hw_dma_area + pos * frame_bytes);
+			size_t i, n = chunk * channels;
 
 			for (i = 0; i < n; i++)
 				dst[i] = cpu_to_le32((u32)le16_to_cpu(src[i]) << 8);
@@ -3873,11 +3983,12 @@ static int mso9385_audio_pcm_ack(struct snd_soc_component *comp,
 	dma_wmb();
 	mstar_flush_miu_pipe();
 
-	riu_write(dma, HWDMA1_WR_INC, (u16)(delta >> 1));
+	units = ((u64)delta * channels) >> 2;
+	riu_write(dma, HWDMA1_WR_INC, (u16)units);
 	aud->appl_ptr += delta;
 	if (aud->appl_ptr >= runtime->boundary)
 		aud->appl_ptr -= runtime->boundary;
-	aud->hw_units_pushed += (u64)(delta >> 1);
+	aud->hw_units_pushed += units;
 
 	spin_unlock_irqrestore(&aud->lock, flags);
 	return 0;
@@ -3951,7 +4062,8 @@ mso9385_audio_pcm_pointer(struct snd_soc_component *comp,
 		   (aud->hw_units_pushed - raw_lvl) : 0;
 	spin_unlock_irqrestore(&aud->lock, flags);
 
-	return (snd_pcm_uframes_t)((consumed * 2) % runtime->buffer_size);
+	return (snd_pcm_uframes_t)(div_u64(consumed << 2, runtime->channels) %
+				   runtime->buffer_size);
 }
 
 static int mso9385_audio_pcm_new(struct snd_soc_component *comp,
@@ -3980,10 +4092,13 @@ static struct snd_soc_dai_driver mso9385_audio_cpu_dai_drv = {
 	.playback = {
 		.stream_name = "HDMI Playback",
 		.channels_min = 2,
-		.channels_max = 2,
+		.channels_max = 8,
 		.rates = SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
-			 SNDRV_PCM_RATE_48000,
-		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE,
+			 SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_88200 |
+			 SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_176400 |
+			 SNDRV_PCM_RATE_192000,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
+			   SNDRV_PCM_FMTBIT_IEC958_SUBFRAME_LE,
 	},
 };
 
@@ -4071,9 +4186,10 @@ static int mso9385_audio_init(struct mso9385_gop *gop, struct device *dev)
 
 	ret = drm_connector_hdmi_audio_init(&gop->connector, dev,
 					    &mso9385_hdmi_audio_funcs,
-					    2,
+					    8,
 					    SNDRV_PCM_FMTBIT_S16_LE |
-					    SNDRV_PCM_FMTBIT_S24_LE,
+					    SNDRV_PCM_FMTBIT_S24_LE |
+					    SNDRV_PCM_FMTBIT_IEC958_SUBFRAME_LE,
 					    false, -1);
 	if (ret) {
 		dev_warn(dev, "HDMI audio codec init failed: %d\n", ret);
