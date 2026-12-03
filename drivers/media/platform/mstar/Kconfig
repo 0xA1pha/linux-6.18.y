@@ -64,3 +64,14 @@ config VIDEO_MSTAR_MSO9385_MFE
 	help
 	  Enable the MStar MSO9385 MFE hardware V4L2 mem2mem H.264 video encoder.
 
+config VIDEO_MSTAR_MSO9385_MHE
+	tristate "MStar MSO9385 MHE HEVC video encoder"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV && OF
+	depends on DMA_CMA
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	  Enable the MStar MSO9385 MHE hardware V4L2 mem2mem HEVC/H.265 video
+	  encoder.
+
