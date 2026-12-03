@@ -28,15 +28,18 @@
 	/*
 	 * Real CM311-3 (2 GiB single-MIU0 DRAM: 0x20000000 .. 0xa0000000):
 	 * MBoot enables MIU0 write-protection blocks over LX_MEM (0x20200000..
-	 * 0x5ad00000) and LX_MEM2 (0x60000000..0xa0000000), leaving the gap
-	 * 0x5ad00000..0x60000000 unprotected for media DMA clients:
-	 * - Pool 1 (LX_MEM):  0x20200000 .. 0x5a200000 (928 MiB)
-	 * - DIP CMA pool:     0x5dc00000 .. 0x60000000 (36 MiB, reusable, 4 MiB aligned)
-	 * - Pool 2 (LX_MEM2): 0x60000000 .. 0xa0000000 (1024 MiB)
+	 * 0x5ad00000) and LX_MEM2 (0x60000000..0xa0000000). On boot,
+	 * mso9385-socinfo trims MIU0 protect block 0 down to 0x4d000000 to
+	 * expose the lower-1GiB media pool (0x4d000000..0x60000000, 304 MiB):
+	 * - Pool 1 (LX_MEM):   0x20200000 .. 0x4d000000 (718 MiB, protected)
+	 * - VDEC/VENC CMA:     0x55000000 .. 0x5b000000 (72M vdec + 24M venc, reusable)
+	 * - DIP CMA pool:      0x5dc00000 .. 0x60000000 (36 MiB, reusable)
+	 * - Pool 2 (LX_MEM2):  0x60000000 .. 0xa0000000 (1024 MiB, protected)
 	 */
 	memory@20200000 {
 		device_type = "memory";
-		reg = <0x0 0x20200000 0x0 0x3a000000>,
+		reg = <0x0 0x20200000 0x0 0x2ce00000>,
+		      <0x0 0x55000000 0x0 0x06000000>,
 		      <0x0 0x5dc00000 0x0 0x02400000>,
 		      <0x0 0x60000000 0x0 0x40000000>;
 	};
@@ -45,6 +48,36 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
+
+		/*
+		 * 128 MiB dedicated internal pool for VPU-R2 firmware (1M),
+		 * ShareMem/rings (1M), ES bitstream ring (6M), and uncompressed
+		 * 4K-capable DPB (120M).
+		 */
+		vdec_mem: video-decoder@4d000000 {
+			reg = <0x0 0x4d000000 0x0 0x08000000>;
+			no-map;
+		};
+
+		/*
+		 * 72 MiB reusable CMA pool (4 MiB aligned) for VDEC V4L2
+		 * CAPTURE buffers (with struct pages for DMA-BUF export).
+		 */
+		vdec_dma: dma-pool@55000000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0 0x55000000 0x0 0x04800000>;
+			reusable;
+		};
+
+		/*
+		 * 24 MiB reusable CMA pool (4 MiB aligned) for MFE/MHE
+		 * hardware video encoders.
+		 */
+		venc_dma: dma-pool@59800000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0 0x59800000 0x0 0x01800000>;
+			reusable;
+		};
 
 		/*
 		 * Audio R2 + SE-DSP (DSP2) coprocessor pool (stock MI_MAD_ADV_BUF)
@@ -233,5 +266,10 @@
 
 &dip {
 	memory-region = <&dip_dma>;
+	status = "okay";
+};
+
+&vdec {
+	memory-region = <&vdec_dma>, <&vdec_mem>;
 	status = "okay";
 };
