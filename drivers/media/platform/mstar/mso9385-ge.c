@@ -70,8 +70,10 @@
 #define GE_CALC_SRC_SIZE            BIT(13)
 #define GE_EXT_PIXEL_MODE           BIT(14)
 #define GE_ONE_PIXEL                BIT(15)
-#define GE_STATUS_IDLE_MASK         (GENMASK(7, 3) | BIT(1) | BIT(0))
+#define GE_STATUS_IDLE_MASK         (GENMASK(7, 3) | BIT(0))
 #define GE_STATUS_IDLE              BIT(7)
+#define GE_STATUS_FIFO_SLOTS        GENMASK(15, 11)
+#define GE_STATUS_FIFO_EMPTY        BIT(15)
 #define GE_FORMAT_RGB565            8
 #define GE_CMD_FILL                 0x30
 #define GE_CMD_BITBLT               BIT(6)
@@ -152,8 +154,10 @@ static int mso9385_ge_wait_idle(struct mso9385_ge *ge)
 {
 	u16 status;
 
+	/* Match the factory fence: command FIFO, 2D queue and busy bit 0. */
 	return readw_poll_timeout(ge->regs + GE_REG(GE_REG_STATUS), status,
-				  (status & GE_STATUS_IDLE_MASK) == GE_STATUS_IDLE,
+				  (status & GE_STATUS_IDLE_MASK) == GE_STATUS_IDLE &&
+				  (status & GE_STATUS_FIFO_SLOTS) >= GE_STATUS_FIFO_EMPTY,
 				  10, GE_TIMEOUT_US);
 }
 
