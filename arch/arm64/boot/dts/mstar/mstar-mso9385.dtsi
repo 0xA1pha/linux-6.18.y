@@ -432,6 +432,16 @@
 				status = "disabled";
 			};
 
+			dip: video-processor@1f266800 {
+				compatible = "mstar,mso9385-dip";
+				reg = <0x0 0x1f266800 0x0 0x600>,
+				      <0x0 0x1f201750 0x0 0xc>;
+				reg-names = "dip", "clk";
+				interrupt-parent = <&intc_irq1>;
+				interrupts = <GIC_SPI 0x1d IRQ_TYPE_LEVEL_HIGH>;
+				status = "disabled";
+			};
+
 			gop: display@1f240400 {
 				compatible = "mstar,mso9385-gop";
 				reg = <0x0 0x1f240400 0x0 0x1e00>,

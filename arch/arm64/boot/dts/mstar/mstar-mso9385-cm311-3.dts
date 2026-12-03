@@ -27,12 +27,17 @@
 
 	/*
 	 * Real CM311-3 (2 GiB single-MIU0 DRAM: 0x20000000 .. 0xa0000000):
+	 * MBoot enables MIU0 write-protection blocks over LX_MEM (0x20200000..
+	 * 0x5ad00000) and LX_MEM2 (0x60000000..0xa0000000), leaving the gap
+	 * 0x5ad00000..0x60000000 unprotected for media DMA clients:
 	 * - Pool 1 (LX_MEM):  0x20200000 .. 0x5a200000 (928 MiB)
+	 * - DIP CMA pool:     0x5dc00000 .. 0x60000000 (36 MiB, reusable, 4 MiB aligned)
 	 * - Pool 2 (LX_MEM2): 0x60000000 .. 0xa0000000 (1024 MiB)
 	 */
 	memory@20200000 {
 		device_type = "memory";
 		reg = <0x0 0x20200000 0x0 0x3a000000>,
+		      <0x0 0x5dc00000 0x0 0x02400000>,
 		      <0x0 0x60000000 0x0 0x40000000>;
 	};
 
@@ -53,23 +58,34 @@
 			no-map;
 		};
 
-		/* Image DMA uses the MIU0 gap between LX_MEM and LX_MEM2. */
+		/* Image DMA uses the unprotected MIU0 gap between LX_MEM and LX_MEM2. */
 		ge_dma: dma-pool@5c200000 {
 			compatible = "shared-dma-pool";
-			reg = <0x0 0x5c200000 0x0 0x01000000>;
+			reg = <0x0 0x5c200000 0x0 0x00800000>;
 			no-map;
 		};
 
-		njpd_dma: dma-pool@5d200000 {
+		njpd_dma: dma-pool@5ca00000 {
 			compatible = "shared-dma-pool";
-			reg = <0x0 0x5d200000 0x0 0x01000000>;
+			reg = <0x0 0x5ca00000 0x0 0x00800000>;
 			no-map;
 		};
 
-		gpd_dma: dma-pool@5e200000 {
+		gpd_dma: dma-pool@5d200000 {
 			compatible = "shared-dma-pool";
-			reg = <0x0 0x5e200000 0x0 0x01000000>;
+			reg = <0x0 0x5d200000 0x0 0x00800000>;
 			no-map;
+		};
+
+		/*
+		 * 36 MiB reusable CMA pool (4 MiB aligned) in the unprotected
+		 * MIU0 gap for DIP vb2 frames (with struct pages for DMA-BUF
+		 * export to GOP V0) plus the 12 MiB 3DDI / Mode-8 DNR ring.
+		 */
+		dip_dma: dma-pool@5dc00000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0 0x5dc00000 0x0 0x02400000>;
+			reusable;
 		};
 	};
 
@@ -212,5 +228,10 @@
 
 &gpd {
 	memory-region = <&gpd_dma>;
+	status = "okay";
+};
+
+&dip {
+	memory-region = <&dip_dma>;
 	status = "okay";
 };
