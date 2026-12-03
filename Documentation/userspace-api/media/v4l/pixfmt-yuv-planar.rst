@@ -79,6 +79,13 @@ All components are stored with the same number of bits per component.
       - Cr, Cb
       - Yes
       - Linear
+    * - V4L2_PIX_FMT_NV12_16L32
+      - 'NT32'
+      - 8
+      - 4:2:0
+      - Cb, Cr
+      - Yes
+      - 16 bytes × 32 rows
     * - V4L2_PIX_FMT_NV12M
       - 'NM12'
       - 8
@@ -378,6 +385,7 @@ with no padding between each component. A group of 4 components are stored over
 .. _V4L2-PIX-FMT-NV12MT-16X16:
 .. _V4L2-PIX-FMT-NV12-4L4:
 .. _V4L2-PIX-FMT-NV12-16L16:
+.. _V4L2-PIX-FMT-NV12-16L32:
 .. _V4L2-PIX-FMT-NV12-32L32:
 .. _V4L2-PIX-FMT-NV12M-8L128:
 .. _V4L2-PIX-FMT-NV12-8L128:
@@ -431,6 +439,12 @@ identical.
 tiles linearly in memory. The line stride and image height must be
 aligned to a multiple of 16. The layouts of the luma and chroma planes are
 identical.
+
+``V4L2_PIX_FMT_NV12_16L32`` (``'NT32'``) stores NV12 in one memory plane.
+The luma and CbCr planes each use tiles of 16 bytes by 32 rows. Tiles are
+stored in raster order, with 512 bytes per tile. Align the stride to 16
+bytes, the luma plane height to 32 rows and the chroma plane height to 32
+chroma rows. The CbCr plane begins at ``bytesperline * ALIGN(height, 32)``.
 
 ``V4L2_PIX_FMT_NV12_32L32`` stores pixels in 32x32 tiles, and stores
 tiles linearly in memory. The line stride and image height must be
