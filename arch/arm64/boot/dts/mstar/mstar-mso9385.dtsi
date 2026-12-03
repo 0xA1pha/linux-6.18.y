@@ -245,7 +245,7 @@
 		};
 
 		uart0: serial@1f201300 {
-			compatible = "ns16550a";
+			compatible = "mstar,mso9385-uart", "ns16550a";
 			reg = <0x0 0x1f201300 0x0 0x100>;
 			interrupts-extended = <&intc_irq0 GIC_SPI 0x00 IRQ_TYPE_LEVEL_HIGH>;
 			reg-shift = <3>;
@@ -257,7 +257,7 @@
 		};
 
 		uart1: serial@1f220c00 {
-			compatible = "ns16550a";
+			compatible = "mstar,mso9385-uart", "ns16550a";
 			reg = <0x0 0x1f220c00 0x0 0x100>;
 			interrupts-extended = <&intc_irq0 GIC_SPI 0x27 IRQ_TYPE_LEVEL_HIGH>;
 			reg-shift = <3>;
@@ -269,7 +269,7 @@
 		};
 
 		uart2: serial@1f220d00 {
-			compatible = "ns16550a";
+			compatible = "mstar,mso9385-uart", "ns16550a";
 			reg = <0x0 0x1f220d00 0x0 0x100>;
 			interrupts-extended = <&intc_irq0 GIC_SPI 0x32 IRQ_TYPE_LEVEL_HIGH>;
 			reg-shift = <3>;

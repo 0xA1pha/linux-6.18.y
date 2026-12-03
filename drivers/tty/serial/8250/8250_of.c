@@ -115,6 +115,35 @@ static int lpc32xx_handle_irq(struct uart_port *port)
 	return 1;
 }
 
+static int mstar_mso9385_handle_irq(struct uart_port *port)
+{
+	struct uart_8250_port *up = up_to_u8250p(port);
+	unsigned int iir;
+
+	guard(serial8250_rpm)(up);
+
+	iir = serial_port_in(port, UART_IIR);
+	if ((iir & UART_IIR_BUSY) == UART_IIR_BUSY) {
+		/*
+		 * MStar PIU UART maps the DesignWare USR status register at
+		 * register index 7 (UART_SCR). Reading it clears the level
+		 * BUSY interrupt triggered by writing LCR while TX is active.
+		 */
+		guard(uart_port_lock_irqsave)(port);
+		(void)serial_port_in(port, UART_SCR);
+		serial_port_out(port, UART_LCR, up->lcr);
+		return 1;
+	}
+
+	if (iir & UART_IIR_NO_INT)
+		return 0;
+
+	guard(uart_port_lock_check_sysrq_irqsave)(port);
+	serial8250_handle_irq_locked(port, iir);
+
+	return 1;
+}
+
 /*
  * Fill a struct uart_port for a given device node
  */
@@ -217,6 +246,9 @@ static int of_platform_serial_setup(struct platform_device *ofdev,
 	}
 	if (ret)
 		goto err_pmruntime;
+
+	if (of_device_is_compatible(np, "mstar,mso9385-uart"))
+		port->handle_irq = mstar_mso9385_handle_irq;
 
 	if (IS_REACHABLE(CONFIG_SERIAL_8250_FSL) &&
 	    (of_device_is_compatible(np, "fsl,ns16550") ||

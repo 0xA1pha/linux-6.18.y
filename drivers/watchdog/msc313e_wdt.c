@@ -46,7 +46,9 @@ static u32 msc313e_wdt_get_hw_timeout(struct msc313e_wdt_priv *priv)
 static void msc313e_wdt_set_hw_timeout(struct msc313e_wdt_priv *priv,
 				       unsigned int timeout)
 {
-	u32 t = timeout * clk_get_rate(priv->clk);
+	unsigned long rate = clk_get_rate(priv->clk);
+	unsigned int max_hw_sec = priv->wdev.max_hw_heartbeat_ms / 1000;
+	u32 t = min(timeout, max_hw_sec) * rate;
 
 	/* Clear before to prevent premature reset during non-atomic updates. */
 	writew(1, priv->base + REG_WDT_CLR);
@@ -165,7 +167,7 @@ static int msc313e_wdt_probe(struct platform_device *pdev)
 	rate = clk_get_rate(priv->clk);
 	if (!rate)
 		return -EINVAL;
-	priv->wdev.max_timeout = U32_MAX / rate;
+	priv->wdev.max_hw_heartbeat_ms = (U32_MAX / rate) * 1000;
 	priv->wdev.timeout = MSC313E_WDT_DEFAULT_TIMEOUT;
 
 	watchdog_set_drvdata(&priv->wdev, priv);
