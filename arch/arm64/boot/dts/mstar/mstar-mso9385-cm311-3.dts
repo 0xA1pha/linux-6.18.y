@@ -273,3 +273,8 @@
 	memory-region = <&vdec_dma>, <&vdec_mem>;
 	status = "okay";
 };
+
+&mfe {
+	memory-region = <&venc_dma>;
+	status = "okay";
+};

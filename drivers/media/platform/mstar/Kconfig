@@ -54,3 +54,13 @@ config VIDEO_MSTAR_MSO9385_VDEC
 	  Enable the MStar MSO9385 VPU-R2 + HVD/EVD stateful V4L2 video
 	  decoder supporting H.264, HEVC, VP9 and VP8.
 
+config VIDEO_MSTAR_MSO9385_MFE
+	tristate "MStar MSO9385 MFE H.264 video encoder"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV && OF
+	depends on DMA_CMA
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	  Enable the MStar MSO9385 MFE hardware V4L2 mem2mem H.264 video encoder.
+
