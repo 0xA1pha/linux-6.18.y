@@ -514,6 +514,14 @@
 				interrupt-names = "vsync";
 				status = "disabled";
 			};
+
+			adec: audio-decoder@1f225200 {
+				compatible = "mstar,mso9385-adec";
+				reg = <0x0 0x1f225200 0x0 0xe00>,
+				      <0x0 0x1f2c7800 0x0 0x600>;
+				reg-names = "aud-mad", "aud-clk";
+				status = "disabled";
+			};
 		};
 
 		gpu: gpu@1f360000 {

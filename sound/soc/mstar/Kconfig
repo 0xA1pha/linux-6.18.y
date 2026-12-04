@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config SND_SOC_MSTAR_MSO9385_ADEC
+	tristate "MStar MSO9385 Audio R2 Hardware Audio Decoder"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	select SND_COMPRESS_OFFLOAD
+	select SND_PCM
+	help
+	  Say Y or M here to enable the MStar MSO9385 Audio R2 hardware
+	  audio decoder driver. It exposes an ALSA Compress Offload playback
+	  device feeding the Audio R2 ES0 ring buffer (supporting AC-3,
+	  E-AC-3, AAC/HE-AAC, MP2/MP3, DTS, FLAC, Vorbis, WMA, Opus) routed
+	  through SE-DSP CH5 to HDMI-TX, and an ALSA PCM Capture device
+	  reading decoded 48 kHz 16-bit stereo PCM back from the SE-DSP
+	  PCM Capture0 ring buffer.

@@ -240,6 +240,11 @@
 	status = "okay";
 };
 
+&adec {
+	memory-region = <&audio_dsp_mem>;
+	status = "okay";
+};
+
 &cec {
 	status = "okay";
 };
