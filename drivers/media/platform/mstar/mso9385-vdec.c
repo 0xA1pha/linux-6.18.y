@@ -131,7 +131,17 @@
 #define CLK_VP8			0x074
 #define CLK_VPU			0x2c0
 #define CLK_HVD			0x2d0
+#define CLK_MVD_E4		0x2e4
+#define CLK_MVD_E8		0x2e8
+#define CLK_MVD_E9		0x2e9
+#define CLK_MVD_EC		0x2ec
+#define CLK_MVD_ED		0x2ed
+#define CLK_MVD_F0		0x2f0
+#define CLK_MVD_F1		0x2f1
 #define CLK_EVD_PPU		0x2f4
+
+#define MVD_REG_FALLBACK_PA	0x1f202200ULL
+#define MVD_REG_FALLBACK_SZ	0x200
 
 /* CHIPTOP offset relative to chiptop base (0x1f203c00) */
 #define CHIPTOP_VPU_EN		0x054
@@ -150,14 +160,32 @@
 #define VDEC_CODEC_HEVC		7
 #define VDEC_CODEC_VP9		8
 #define VDEC_CODEC_AVS2		10
+#define VDEC_CODEC_MVD_MPEG4	0x00
+#define VDEC_CODEC_MVD_MPEG2	0x10
 
 /* VPU Firmware Commands */
 #define VPU_CMD_DUAL_MODE	0x0003010a
 #define VPU_CMD_GET_FW_VER	0x0003010c
 #define VPU_CMD_TASK_CREATE	0x00040102
+#define VPU_CMD_MVD_TASK_CREATE	0x00040103
 #define VPU_CMD_TASK_DELETE	0x00040201
 #define VPU_CMD_TASK_START	0x00040300
 #define VPU_CMD_CODEC_KEY	0x00040301
+
+/* MVD Firmware Regions (offsets from fw_buf) */
+#define MVD_VBBU_OFF		0x115400
+#define MVD_DISPQ_OFF		0x117400
+#define MVD_DISPQ_ENTRIES	12
+#define MVD_DISPQ_ENTRY_SZ	0x5c
+#define MVD_DISPQ_VIEW_CNT_OFF	1172
+#define MVD_DRAMQ_DESC_OFF	0x119400
+#define MVD_SLQ_OFF		0x120000
+#define MVD_SLQ_SIZE		0x2000
+#define MVD_INT_BUF_OFF		VDEC_SHM_OFF
+#define MVD_SHM_MAGIC0		0x08043656
+#define MVD_SHM_MAGIC1		0x00000377
+#define MVD_TRAILER_LEN		256
+#define MVD_HW_RESERVE_SZ	0x200000
 
 #define HVD_CMD_PLAY		0x00020102
 #define HVD_CMD_ENABLE_DISPQ	0x00020210
@@ -214,6 +242,7 @@ struct mso9385_vdec_fmt {
 	u32 fourcc;
 	u8 codec_sel;
 	bool is_evd;
+	bool is_mvd;
 	bool is_output;
 };
 
@@ -254,6 +283,18 @@ static const struct mso9385_vdec_fmt vdec_out_fmts[] = {
 		.is_evd = false,
 		.is_output = true,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_MPEG2,
+		.codec_sel = VDEC_CODEC_MVD_MPEG2,
+		.is_mvd = true,
+		.is_output = true,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_MPEG4,
+		.codec_sel = VDEC_CODEC_MVD_MPEG4,
+		.is_mvd = true,
+		.is_output = true,
+	},
 };
 
 static const struct mso9385_vdec_fmt vdec_cap_fmts[] = {
@@ -278,6 +319,7 @@ struct mso9385_vdec_dev {
 	void __iomem *vpu_base;		/* 0x1f200600 */
 	void __iomem *hvd_base;		/* 0x1f203600 */
 	void __iomem *evd_base;		/* 0x1f203800 */
+	void __iomem *mvd_base;		/* 0x1f202200 */
 	void __iomem *clkgen_base;	/* 0x1f201400 */
 	void __iomem *chiptop_base;	/* 0x1f203c00 */
 	void __iomem *evd_miu_base;	/* 0x1f221300 */
@@ -329,6 +371,9 @@ struct mso9385_vdec_ctx {
 	u16 dispq_size;
 	u16 dispq_rd;
 	u32 es_wptr;
+	u32 slq_wptr;
+	u32 slq_es_end[MVD_SLQ_SIZE / 8];
+	u32 mvd_byte_cnt;
 	u32 vbbu_end_off[VBBU_RING_ENTRIES];
 	u32 out_seq;
 	u32 cap_seq;
@@ -402,6 +447,27 @@ static void vpu_init_clocks(struct mso9385_vdec_dev *d)
 	usleep_range(1000, 1500);
 }
 
+static void mvd_power_ctrl(struct mso9385_vdec_dev *d, bool enable)
+{
+	u8 v;
+
+	v = readb(d->clkgen_base + CLK_MVD_E4) & 0xe3;
+	writeb(enable ? (v & ~0x03) : (v | 0x03), d->clkgen_base + CLK_MVD_E4);
+
+	v = readb(d->clkgen_base + CLK_MVD_E8);
+	writeb(enable ? (v & ~0x3f) : (v | 0x3f), d->clkgen_base + CLK_MVD_E8);
+	v = readb(d->clkgen_base + CLK_MVD_E9);
+	writeb(enable ? (v & ~0x03) : (v | 0x03), d->clkgen_base + CLK_MVD_E9);
+	v = readb(d->clkgen_base + CLK_MVD_EC);
+	writeb(enable ? (v & ~0x03) : (v | 0x03), d->clkgen_base + CLK_MVD_EC);
+	v = readb(d->clkgen_base + CLK_MVD_ED);
+	writeb(enable ? (v & ~0x03) : (v | 0x03), d->clkgen_base + CLK_MVD_ED);
+	v = readb(d->clkgen_base + CLK_MVD_F0);
+	writeb(enable ? (v & ~0x03) : (v | 0x03), d->clkgen_base + CLK_MVD_F0);
+	v = readb(d->clkgen_base + CLK_MVD_F1);
+	writeb(enable ? (v & ~0x0f) : (v | 0x0f), d->clkgen_base + CLK_MVD_F1);
+}
+
 static void vpu_gate_clocks(struct mso9385_vdec_dev *d)
 {
 	clk_w16(d, CLK_VPU, clk_r16(d, CLK_VPU) | BIT(0));
@@ -410,6 +476,7 @@ static void vpu_gate_clocks(struct mso9385_vdec_dev *d)
 	clk_w16(d, CLK_EVD_PPU, clk_r16(d, CLK_EVD_PPU) | BIT(0));
 	clk_w16(d, CLK_AEC, clk_r16(d, CLK_AEC) | BIT(0));
 	clk_w16(d, CLK_VP8, clk_r16(d, CLK_VP8) | BIT(0));
+	mvd_power_ctrl(d, false);
 }
 
 static void vpu_sw_rst(struct mso9385_vdec_dev *d)
@@ -1018,6 +1085,316 @@ static int vdec_evd_prime_avs2(struct mso9385_vdec_ctx *ctx)
 	return 0;
 }
 
+static int mvd_send_cmd(struct mso9385_vdec_dev *d, u8 cmd,
+			u8 a0, u8 a1, u8 a2, u8 a3, u8 a4)
+{
+	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
+	u32 *desc = (u32 *)(fw_buf + MVD_DRAMQ_DESC_OFF);
+	u32 q_off = READ_ONCE(desc[0]);
+	u32 wptr, next_wptr;
+	u32 *slot;
+	int i;
+
+	if (!q_off)
+		return -ENODEV;
+
+	wptr = READ_ONCE(desc[12]);
+	next_wptr = (wptr + 8 >= 0x200) ? 0 : (wptr + 8);
+
+	for (i = 0; i < 200; i++) {
+		rmb();
+		if (next_wptr != READ_ONCE(desc[4]))
+			break;
+		usleep_range(500, 1000);
+	}
+	if (next_wptr == READ_ONCE(desc[4])) {
+		dev_warn(d->dev, "MVD DRAM CMDQ full (cmd=%#x)\n", cmd);
+		return -EBUSY;
+	}
+
+	slot = (u32 *)(fw_buf + q_off + wptr);
+	WRITE_ONCE(slot[1], (u32)a0 | ((u32)a1 << 8) |
+			    ((u32)a2 << 16) | ((u32)a3 << 24));
+	wmb();
+	mstar_flush_miu_pipe();
+	WRITE_ONCE(slot[0], (u32)cmd | ((u32)a4 << 16));
+	wmb();
+	mstar_flush_miu_pipe();
+	WRITE_ONCE(desc[12], next_wptr);
+	wmb();
+	mstar_flush_miu_pipe();
+	return 0;
+}
+
+static int mvd_send_addr_cmd(struct mso9385_vdec_dev *d, u8 cmd,
+			     u32 miu_addr, u8 a4)
+{
+	u32 v = miu_addr >> 3;
+
+	return mvd_send_cmd(d, cmd, v & 0xff, (v >> 8) & 0xff,
+			    (v >> 16) & 0xff, (v >> 24) & 0xff, a4);
+}
+
+static void mvd_init_hw(struct mso9385_vdec_dev *d)
+{
+	int i;
+	u8 v;
+
+	mvd_power_ctrl(d, true);
+
+	/* MVD SRAM power on: clear BIT(2) at 0x1f2e2440 */
+	writeb(readb(d->sram_pwr_base + SRAM_PWR_VPU) & ~BIT(2),
+	       d->sram_pwr_base + SRAM_PWR_VPU);
+	usleep_range(1000, 1500);
+
+	/* HAL_MVD_SetSyncClk(0): clear BIT(4) */
+	v = readb(d->mvd_base + 0x00) & ~BIT(4);
+	writeb(v, d->mvd_base + 0x00);
+
+	/* HAL_MVD_RstHW: pulse BIT(6), then pulse BIT(0), poll byte1 BIT(1) */
+	writeb(readb(d->mvd_base + 0x00) | BIT(6), d->mvd_base + 0x00);
+	writeb(readb(d->mvd_base + 0x00) & ~BIT(6), d->mvd_base + 0x00);
+	writeb(readb(d->mvd_base + 0x00) | BIT(0), d->mvd_base + 0x00);
+	writeb(readb(d->mvd_base + 0x00) & ~BIT(0), d->mvd_base + 0x00);
+
+	for (i = 0; i < 200; i++) {
+		if (readb(d->mvd_base + 0x01) & BIT(1))
+			break;
+		usleep_range(500, 1000);
+	}
+}
+
+static int mvd_hw_boot_task(struct mso9385_vdec_ctx *ctx)
+{
+	struct mso9385_vdec_dev *d = ctx->dev;
+	const struct mso9385_vdec_fmt *fmt = ctx->out_fmt;
+	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
+	u8 *shm = d->pool_va + VDEC_SHM_OFF;
+	u32 int_miu, mvd_fb_size, hw_base, iap_miu, dp_miu, mv_miu;
+	u32 ud_miu, ud_sz, slq_start, slq_end, st = 0;
+	u32 v, k;
+	int i, ret;
+
+	if (!d->mvd_base)
+		return -ENODEV;
+	if (d->fb_size <= MVD_HW_RESERVE_SZ + 0x400000)
+		return -ENOMEM;
+
+	memset(fw_buf, 0, VDEC_FW_MAX_SIZE + VDEC_SHM_SIZE);
+	memcpy(fw_buf, d->fw_cache, d->fw_size);
+
+	/* 1. Reset VPU-R2, enable clocks, configure caches & MVD HW */
+	vpu_sw_rst(d);
+	vpu_init_clocks(d);
+	vpu_cpu_setting(d, d->fw_miu);
+	mvd_init_hw(d);
+
+	/* 2. Populate VPU boot header */
+	*(u8 *)(fw_buf + 202) = 1;
+	*(u32 *)(fw_buf + 28) = 0;
+	*(u32 *)(fw_buf + 204) = 0xffffffff;
+	*(u32 *)(fw_buf + 16) = 0x1c9c3800;	/* 480 MHz */
+	*(u32 *)(fw_buf + 20) = 1;
+	*(u32 *)(fw_buf + 208) = 0;
+	*(u32 *)(fw_buf + 212) = 0;
+	*(u32 *)(fw_buf + 216) = 0;
+	*(u32 *)(fw_buf + 80) = 0xffffffff;
+
+	/* 3. Pre-populate MVD VBBU / DispQ / DRAM CMDQ / SHM handshake */
+	*(u32 *)(fw_buf + MVD_VBBU_OFF + 64) = d->fw_miu;
+	*(u32 *)(fw_buf + MVD_DRAMQ_DESC_OFF + 0) = 0x11a400;
+	*(u32 *)(fw_buf + MVD_DRAMQ_DESC_OFF + 32) = 0x11b400;
+	*(u32 *)(shm + 0) = 1;
+
+	wmb();
+	mstar_flush_miu_pipe();
+
+	/* 4. Release VPU-R2 from reset and wait for ctl_init_done */
+	vpu_sw_rst_release(d);
+
+	for (i = 0; i < 500; i++) {
+		rmb();
+		st = READ_ONCE(*(u32 *)(fw_buf + 28));
+		if (st)
+			break;
+		usleep_range(1000, 1200);
+	}
+	if (!st) {
+		dev_err(d->dev, "VPU-R2 boot timeout (MVD)\n");
+		ret = -ETIMEDOUT;
+		goto err_stop;
+	}
+
+	/* 5. IQMem handshake if requested by firmware */
+	if (READ_ONCE(fw_buf[201])) {
+		vpu_w16(d, VPU_REG_IQMEM_790,
+			vpu_r16(d, VPU_REG_IQMEM_790) | 0x10);
+		vpu_w16(d, VPU_REG_IQMEM_7B0,
+			vpu_r16(d, VPU_REG_IQMEM_7B0) | 0x20);
+		WRITE_ONCE(fw_buf[200], 1);
+		wmb();
+		mstar_flush_miu_pipe();
+		for (i = 0; i < 500; i++) {
+			rmb();
+			if (READ_ONCE(fw_buf[200]) == 2)
+				break;
+			usleep_range(1000, 1200);
+		}
+		vpu_w16(d, VPU_REG_IQMEM_790,
+			vpu_r16(d, VPU_REG_IQMEM_790) & ~0x10);
+		vpu_w16(d, VPU_REG_IQMEM_7B0,
+			vpu_r16(d, VPU_REG_IQMEM_7B0) & ~0x20);
+		WRITE_ONCE(fw_buf[200], 3);
+		wmb();
+		mstar_flush_miu_pipe();
+	}
+
+	/* 6. Create MVD Task 0 and wait for MVD FW ready magic */
+	ret = vdec_send_cmd_mbox(d, VPU_CMD_DUAL_MODE, 0, 0);
+	if (ret)
+		goto err_stop;
+	ret = vdec_send_cmd_mbox(d, VPU_CMD_MVD_TASK_CREATE, VDEC_SHM_OFF, 0);
+	if (ret)
+		goto err_stop;
+
+	for (i = 0; i < 500; i++) {
+		rmb();
+		if (READ_ONCE(*(u32 *)(shm + 0)) == MVD_SHM_MAGIC0 &&
+		    READ_ONCE(*(u32 *)(shm + 16)) == MVD_SHM_MAGIC1)
+			break;
+		usleep_range(1000, 1200);
+	}
+	if (READ_ONCE(*(u32 *)(shm + 0)) != MVD_SHM_MAGIC0 ||
+	    READ_ONCE(*(u32 *)(shm + 16)) != MVD_SHM_MAGIC1) {
+		dev_err(d->dev, "MVD InitFW timeout (magic=%#x/%#x t0=%u)\n",
+			READ_ONCE(*(u32 *)(shm + 0)),
+			READ_ONCE(*(u32 *)(shm + 16)), fw_buf[48]);
+		ret = -ETIMEDOUT;
+		goto err_stop;
+	}
+
+	/* 7. Send SetCodecInfo, then start MVD task */
+	int_miu = d->fw_miu + MVD_INT_BUF_OFF;
+	mvd_send_cmd(d, 0x08, fmt->codec_sel, 3, 1, 0, 0); /* SetCodecInfo (FILE/SLQ, no AVSync) */
+
+	ret = vdec_send_cmd_mbox(d, VPU_CMD_CODEC_KEY,
+				 0xfe010000 | (fmt->codec_sel & 0xffff), 0);
+	if (ret)
+		goto err_stop;
+	ret = vdec_send_cmd_mbox(d, VPU_CMD_TASK_START, 0, 0);
+	if (ret)
+		goto err_stop;
+
+	for (i = 0; i < 500; i++) {
+		rmb();
+		if (READ_ONCE(fw_buf[48]) == 4)
+			break;
+		usleep_range(500, 1000);
+	}
+	if (READ_ONCE(fw_buf[48]) != 4) {
+		dev_err(d->dev, "MVD TaskStart timeout (codec=%#x t0=%u)\n",
+			fmt->codec_sel, fw_buf[48]);
+		ret = -ETIMEDOUT;
+		goto err_stop;
+	}
+
+	/* 8. Configure MVD internal buffers, DPB, HW buffers, ES ring */
+	mvd_send_addr_cmd(d, 0x59, d->fw_miu, 0);	  /* SetInternalBase (FW base) */
+	if (fmt->codec_sel <= 2) {
+		mvd_send_cmd(d, 0x31, 3, 0, 0, 0, 0);
+		mvd_send_cmd(d, 0x39, 1, 0, 0, 0, 0);
+	}
+
+	mvd_send_addr_cmd(d, 0x57, int_miu + 0x0000, 0);  /* VolInfo */
+	memset(shm + 0x0000, 0, 0x400);
+	mvd_send_addr_cmd(d, 0x58, int_miu + 0x1000, 0);  /* FrameInfo */
+	memset(shm + 0x1000, 0, 0x400);
+	mvd_send_addr_cmd(d, 0x55, int_miu + 0x2000, 0);  /* Header */
+	if (fmt->codec_sel != VDEC_CODEC_MVD_MPEG2) {
+		*(u32 *)(shm + 0x2020) = 30000;
+		wmb();
+		mstar_flush_miu_pipe();
+	}
+
+	ud_miu = int_miu + 0x3000;
+	ud_sz = 0x4000;
+	v = (ud_miu + ud_sz) >> 3;
+	mvd_send_cmd(d, 0x20, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, 3,
+		     (v >> 24) & 0xff);
+	v = ud_miu >> 3;
+	mvd_send_cmd(d, 0x20, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, 4,
+		     (v >> 24) & 0xff);
+	v = ud_sz >> 3;
+	mvd_send_cmd(d, 0x21, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, 3,
+		     (v >> 24) & 0xff);
+	mvd_send_cmd(d, 0x21, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, 4,
+		     (v >> 24) & 0xff);
+
+	/* Init dummy pattern + PTS table in internal buffer */
+	*(u32 *)(shm + 0xb000) = 0xbe010000;
+	*(u32 *)(shm + 0xb004) = 0x000000fa;
+	for (k = 0; k < 0x8000; k += 0x20)
+		*(u32 *)(shm + 0xb200 + k + 16) = 0xffffffff;
+	wmb();
+	mstar_flush_miu_pipe();
+
+	mvd_send_addr_cmd(d, 0x86, int_miu + 0xb200, 0);  /* PTS table */
+	mvd_send_addr_cmd(d, 0x5c, int_miu + 0x15200, 0); /* DecFrmInfo */
+
+	slq_start = int_miu + 0x20000;
+	slq_end = slq_start + 0x2000;
+	mvd_send_addr_cmd(d, 0x61, slq_end, 0);		  /* SLQ end */
+	mvd_send_addr_cmd(d, 0x60, slq_start, 0);	  /* SLQ start */
+
+	mvd_fb_size = d->fb_size - MVD_HW_RESERVE_SZ;
+	v = d->fb_miu >> 3;
+	mvd_send_cmd(d, 0x12, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff,
+		     ((v >> 24) & 0xff) | 0x20, 0x20); /* FrameBuffAddr (HD 0x20) */
+	mvd_send_cmd(d, 0x46, 8, mvd_fb_size & 0xff, (mvd_fb_size >> 8) & 0xff,
+		     (mvd_fb_size >> 16) & 0xff, (mvd_fb_size >> 24) & 0xff);
+
+	hw_base = ALIGN(d->fb_miu + mvd_fb_size, 0x4000);
+	iap_miu = hw_base;
+	v = iap_miu >> 13;
+	mvd_send_cmd(d, 0x13, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff,
+		     (v >> 24) & 0xff, 0);		  /* IAP (MIU0) */
+	dp_miu = ALIGN(iap_miu + 0xb000, 0x8000);
+	mvd_send_addr_cmd(d, 0x14, dp_miu, 0);		  /* DP */
+	mv_miu = dp_miu + 0x80000;
+	mvd_send_addr_cmd(d, 0x15, mv_miu, 0);		  /* MV */
+
+	/* 9. Enable SLQ (McuMode=2) + MStreamer mode and start playback */
+	mvd_send_cmd(d, 0x6f, 2, 0, 0, 0, 0);	/* SetMcuMode(2) - SLQ */
+	mvd_send_cmd(d, 0x6e, 1, 0, 0, 0, 0);	/* SetMStreamerMode(1) */
+	mvd_send_cmd(d, 0x85, 0, 0, 0, 0, 0);	/* SetFileModeAVSync(0) */
+	mvd_send_cmd(d, 0x0a, 0, 0, 0, 0, 0);	/* EnableAVSync(0) */
+	mvd_send_cmd(d, 0x84, 1, 0, 0, 0, 0);	/* SetDisplayFinishMode(1) */
+	mvd_send_cmd(d, 0x36, 0, 0, 0, 0, 0);	/* SkipToIFrame */
+	usleep_range(2000, 3000);
+	mvd_send_cmd(d, 0x39, 1, 0, 0, 0, 0);	/* Play step 1 */
+	mvd_send_cmd(d, 0x01, 0, 0, 0, 0, 0);	/* Play step 2 */
+	mvd_send_cmd(d, 0x1f, 0, 0, 0, 0, 0);	/* Resume */
+	usleep_range(3000, 4000);
+
+	ctx->vbbu_off = MVD_VBBU_OFF;
+	ctx->dispq_size = MVD_DISPQ_ENTRIES;
+	ctx->dispq_rd = 0;
+	ctx->es_wptr = 0;
+	ctx->slq_wptr = 0;
+	ctx->mvd_byte_cnt = 0;
+	memset(ctx->slq_es_end, 0, sizeof(ctx->slq_es_end));
+	memset(ctx->vbbu_end_off, 0, sizeof(ctx->vbbu_end_off));
+	ctx->idle_polls = 0;
+	ctx->data_end_sent = false;
+	ctx->eos_sent = false;
+	return 0;
+
+err_stop:
+	vpu_sw_rst(d);
+	vpu_gate_clocks(d);
+	return ret;
+}
+
 static int vdec_hw_start(struct mso9385_vdec_ctx *ctx)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
@@ -1028,6 +1405,17 @@ static int vdec_hw_start(struct mso9385_vdec_ctx *ctx)
 	ret = vdec_load_firmware_cache(d);
 	if (ret)
 		return ret;
+
+	if (fmt->is_mvd) {
+		ret = mvd_hw_boot_task(ctx);
+		if (ret)
+			return ret;
+		ctx->hw_started = true;
+		dev_dbg(d->dev, "VPU MVD started codec=%#x (%.4s) fb=%u MiB\n",
+			fmt->codec_sel, (const char *)&fmt->fourcc,
+			d->fb_size >> 20);
+		return 0;
+	}
 
 	if (fmt->codec_sel == VDEC_CODEC_AVS2 && !d->evd_avs2_primed) {
 		ret = vdec_evd_prime_avs2(ctx);
@@ -1058,7 +1446,7 @@ static void vdec_hw_stop(struct mso9385_vdec_ctx *ctx)
 	if (!ctx->hw_started)
 		return;
 
-	if (ctx->cap_seq == 0 && ctx->out_seq > 0) {
+	if (!ctx->out_fmt->is_mvd && ctx->cap_seq == 0 && ctx->out_seq > 0) {
 		u16 err = READ_ONCE(*(u16 *)(shm + SHM_ERR_CODE_OFF));
 		u32 fw_st = READ_ONCE(*(u32 *)(shm + SHM_FW_STATE_OFF));
 		u16 decq = READ_ONCE(*(u16 *)(shm + SHM_DECQ_NUM_OFF));
@@ -1068,6 +1456,20 @@ static void vdec_hw_stop(struct mso9385_vdec_ctx *ctx)
 			"VPU stopped with 0 frames (codec=%u err=%#x fw_st=%#x decq=%u dispq=%u)\n",
 			ctx->out_fmt->codec_sel, err, fw_st, decq, dispq);
 	}
+
+	if (ctx->out_fmt->is_mvd && ctx->cap_seq == 0 && ctx->out_seq > 0) {
+		u32 *desc = (u32 *)(fw_buf + MVD_DRAMQ_DESC_OFF);
+		u8 *dq = fw_buf + MVD_DISPQ_OFF;
+
+		rmb();
+		dev_dbg(d->dev,
+			"VPU MVD stopped with 0 frames (codec=%#x t0=%u cmdq=%u/%u dq=%u/%u)\n",
+			ctx->out_fmt->codec_sel, fw_buf[48],
+			READ_ONCE(desc[4]), READ_ONCE(desc[12]),
+			READ_ONCE(*(u32 *)(dq + 0)), READ_ONCE(*(u32 *)(dq + 32)));
+	}
+	if (ctx->out_fmt->is_mvd)
+		mvd_send_cmd(d, 0x02, 0, 0, 0, 0, 0); /* HAL_MVD_Stop */
 
 	vdec_send_cmd_mbox(d, VPU_CMD_TASK_DELETE, 0, 0);
 	for (i = 0; i < 200; i++) {
@@ -1081,12 +1483,16 @@ static void vdec_hw_stop(struct mso9385_vdec_ctx *ctx)
 	 * Keep EVD primed across healthy AVS2 sessions; reset EVD on other
 	 * codecs or if an AVS2 session failed to produce any frames.
 	 */
-	if (ctx->out_fmt->codec_sel != VDEC_CODEC_AVS2 ||
-	    (ctx->cap_seq == 0 && ctx->out_seq > 0))
-		evd_soft_reset(d);
+	if (ctx->out_fmt->is_mvd) {
+		d->evd_avs2_primed = false;
+	} else {
+		if (ctx->out_fmt->codec_sel != VDEC_CODEC_AVS2 ||
+		    (ctx->cap_seq == 0 && ctx->out_seq > 0))
+			evd_soft_reset(d);
 
-	v = core_r16(d->hvd_base, CORE_REG_CTRL) | BIT(0);
-	core_w16(d->hvd_base, CORE_REG_CTRL, v);
+		v = core_r16(d->hvd_base, CORE_REG_CTRL) | BIT(0);
+		core_w16(d->hvd_base, CORE_REG_CTRL, v);
+	}
 
 	vpu_sw_rst(d);
 	vpu_gate_clocks(d);
@@ -1301,6 +1707,183 @@ static bool vdec_es_space_available(struct mso9385_vdec_ctx *ctx,
 	return false;
 }
 
+static bool mvd_push_slq_packet(struct mso9385_vdec_ctx *ctx,
+				u32 es_off, u32 pkt_len, u64 ts_ns)
+{
+	struct mso9385_vdec_dev *d = ctx->dev;
+	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
+	u8 *shm = d->pool_va + VDEC_SHM_OFF;
+	u32 slq_start = d->fw_miu + MVD_SLQ_OFF;
+	u32 slq_rptr_miu, slq_rptr_off, next_wptr, idx;
+	u32 es_start, es_end;
+	u8 *slq_ent, *pts_ent;
+
+	rmb();
+	slq_rptr_miu = READ_ONCE(*(u32 *)(shm + 0x15304)) << 3;
+	if (slq_rptr_miu >= slq_start && slq_rptr_miu < slq_start + MVD_SLQ_SIZE)
+		slq_rptr_off = slq_rptr_miu - slq_start;
+	else
+		slq_rptr_off = 0;
+
+	next_wptr = (ctx->slq_wptr + 8) % MVD_SLQ_SIZE;
+	if (next_wptr == slq_rptr_off)
+		return false;
+
+	idx = ctx->slq_wptr >> 3;
+	pts_ent = shm + 0xb200 + idx * 0x20;
+	*(u32 *)(pts_ent + 0) = ctx->mvd_byte_cnt & 0xffffff;
+	*(u32 *)(pts_ent + 4) = 0;
+	*(u32 *)(pts_ent + 8) = lower_32_bits(ts_ns);
+	*(u32 *)(pts_ent + 12) = upper_32_bits(ts_ns);
+	*(u32 *)(pts_ent + 16) = 0xffffffff;
+	ctx->mvd_byte_cnt += pkt_len;
+
+	es_start = (d->es_miu + es_off) & 0x7fffffff;
+	es_end = (d->es_miu + es_off + pkt_len) & 0x7fffffff;
+	slq_ent = fw_buf + MVD_SLQ_OFF + ctx->slq_wptr;
+	*(u32 *)(slq_ent + 0) = es_end;
+	*(u32 *)(slq_ent + 4) = es_start;
+	wmb();
+	mstar_flush_miu_pipe();
+
+	ctx->es_wptr = es_off + ALIGN(pkt_len, 16);
+	if (ctx->es_wptr >= VDEC_ES_SIZE)
+		ctx->es_wptr = 0;
+	ctx->slq_es_end[idx] = ctx->es_wptr;
+	ctx->slq_wptr = next_wptr;
+
+	mvd_send_addr_cmd(d, 0x62, slq_start + ctx->slq_wptr, 0);
+	return true;
+}
+
+static bool mvd_es_space_available(struct mso9385_vdec_ctx *ctx,
+				   u32 *out_off, u32 req_len)
+{
+	struct mso9385_vdec_dev *d = ctx->dev;
+	u8 *shm = d->pool_va + VDEC_SHM_OFF;
+	u32 slq_start = d->fw_miu + MVD_SLQ_OFF;
+	u32 aligned_len = ALIGN(req_len, 16);
+	u32 slq_rptr_miu, slq_rptr_off, es_rptr;
+
+	if (aligned_len >= VDEC_ES_SIZE - 4096)
+		return false;
+
+	rmb();
+	slq_rptr_miu = READ_ONCE(*(u32 *)(shm + 0x15304)) << 3;
+	if (slq_rptr_miu >= slq_start && slq_rptr_miu < slq_start + MVD_SLQ_SIZE)
+		slq_rptr_off = slq_rptr_miu - slq_start;
+	else
+		slq_rptr_off = 0;
+
+	if ((ctx->slq_wptr + 8) % MVD_SLQ_SIZE == slq_rptr_off)
+		return false;
+
+	if (ctx->slq_wptr == slq_rptr_off) {
+		if (ctx->es_wptr + aligned_len > VDEC_ES_SIZE)
+			ctx->es_wptr = 0;
+		*out_off = ctx->es_wptr;
+		return true;
+	}
+
+	es_rptr = ctx->slq_es_end[((slq_rptr_off >> 3) + (MVD_SLQ_SIZE / 8) - 1) %
+				  (MVD_SLQ_SIZE / 8)];
+	if (ctx->es_wptr >= es_rptr) {
+		if (ctx->es_wptr + aligned_len <= VDEC_ES_SIZE) {
+			*out_off = ctx->es_wptr;
+			return true;
+		}
+		if (aligned_len + 64 < es_rptr) {
+			*out_off = 0;
+			return true;
+		}
+		return false;
+	}
+	if (ctx->es_wptr + aligned_len + 64 < es_rptr) {
+		*out_off = ctx->es_wptr;
+		return true;
+	}
+	return false;
+}
+
+static bool vdec_feed_output_mvd(struct mso9385_vdec_ctx *ctx)
+{
+	struct mso9385_vdec_dev *d = ctx->dev;
+	u8 *es_buf = d->pool_va + VDEC_ES_OFF;
+	bool fed_any = false;
+
+	while (ctx->out_streaming) {
+		struct vb2_v4l2_buffer *src_vbuf;
+		unsigned long payload, req_len;
+		u32 es_off;
+		void *src_va;
+		u64 ts_ns;
+
+		src_vbuf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+		if (!src_vbuf)
+			break;
+
+		payload = vb2_get_plane_payload(&src_vbuf->vb2_buf, 0);
+		if (payload == 0) {
+			src_vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+			v4l2_m2m_buf_done(src_vbuf, VB2_BUF_STATE_DONE);
+			ctx->draining = true;
+			fed_any = true;
+			continue;
+		}
+
+		req_len = payload;
+		if (!mvd_es_space_available(ctx, &es_off, req_len))
+			break;
+
+		src_vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+		src_va = vb2_plane_vaddr(&src_vbuf->vb2_buf, 0);
+		ts_ns = src_vbuf->vb2_buf.timestamp;
+		ctx->last_pts_ns = ts_ns;
+
+		if (src_va && req_len <= VDEC_ES_SIZE - es_off) {
+			memcpy(es_buf + es_off, src_va, payload);
+			wmb();
+			mstar_flush_miu_pipe();
+
+			if (mvd_push_slq_packet(ctx, es_off, req_len, ts_ns))
+				ctx->out_seq++;
+		}
+
+		v4l2_m2m_buf_done(src_vbuf, VB2_BUF_STATE_DONE);
+		fed_any = true;
+	}
+
+	if (ctx->draining && !ctx->data_end_sent &&
+	    !v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx)) {
+		static const u8 mvd_eos_pat[16] = {
+			0x00, 0x00, 0x01, 0xc6, 0xaa, 0xbb, 0xcc, 0xdd,
+			0xee, 0xff, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+		};
+		u32 es_off;
+		u32 eos_len = sizeof(mvd_eos_pat) + MVD_TRAILER_LEN;
+
+		if (mvd_es_space_available(ctx, &es_off, eos_len)) {
+			u8 *dst = es_buf + es_off;
+
+			memcpy(dst, mvd_eos_pat, sizeof(mvd_eos_pat));
+			*(u32 *)(dst + 16) = 0xbe010000;
+			*(u32 *)(dst + 20) = 0xbe010000;
+			memset(dst + 24, 0xff, MVD_TRAILER_LEN - 8);
+			wmb();
+			mstar_flush_miu_pipe();
+
+			if (mvd_push_slq_packet(ctx, es_off, eos_len,
+						ctx->last_pts_ns)) {
+				ctx->data_end_sent = true;
+				ctx->idle_polls = 0;
+				fed_any = true;
+			}
+		}
+	}
+
+	return fed_any;
+}
+
 static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
@@ -1309,10 +1892,13 @@ static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 	u8 *vbbu = fw_buf + ctx->vbbu_off;
 	bool fed_any = false;
 
+	if (ctx->out_fmt->is_mvd)
+		return vdec_feed_output_mvd(ctx);
+
 	while (ctx->out_streaming) {
 		struct vb2_v4l2_buffer *src_vbuf;
 		u32 head, tail, next_head, es_off;
-		unsigned long payload;
+		unsigned long payload, req_len;
 		void *src_va;
 		u64 ts_ns;
 		u8 *ent;
@@ -1338,7 +1924,8 @@ static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 		if (next_head == tail)
 			break;
 
-		if (!vdec_es_space_available(ctx, head, tail, &es_off, payload))
+		req_len = payload;
+		if (!vdec_es_space_available(ctx, head, tail, &es_off, req_len))
 			break;
 
 		src_vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
@@ -1346,13 +1933,13 @@ static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 		ts_ns = src_vbuf->vb2_buf.timestamp;
 		ctx->last_pts_ns = ts_ns;
 
-		if (src_va && payload <= VDEC_ES_SIZE - es_off) {
+		if (src_va && req_len <= VDEC_ES_SIZE - es_off) {
 			u32 vbbu_len = payload;
 
 			memcpy(es_buf + es_off, src_va, payload);
-			/* AVS/AVS+ hardware requires minimum 16-byte VBBU packet */
 			if (ctx->out_fmt->codec_sel == VDEC_CODEC_AVS &&
 			    payload < 16 && es_off + 16 <= VDEC_ES_SIZE) {
+				/* AVS/AVS+ hardware requires minimum 16-byte VBBU packet */
 				memset(es_buf + es_off + payload, 0, 16 - payload);
 				vbbu_len = 16;
 			}
@@ -1394,12 +1981,160 @@ static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 	return fed_any;
 }
 
+static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
+{
+	struct mso9385_vdec_dev *d = ctx->dev;
+	u8 *dq = d->pool_va + VDEC_FW_OFF + MVD_DISPQ_OFF;
+	bool harvested = false;
+	int budget = 16;
+
+	while (budget-- > 0) {
+		u32 rd, wr, luma_miu, chroma_miu, id_l, id_h;
+		u16 pitch, raw_w, width, height, frm_idx;
+		u32 dst_stride, dst_size, need_size;
+		struct vb2_v4l2_buffer *dst_vbuf;
+		u8 *e, *dst_va;
+
+		rmb();
+		rd = READ_ONCE(*(u32 *)(dq + 0));
+		wr = READ_ONCE(*(u32 *)(dq + 32));
+		if (rd == wr || rd >= MVD_DISPQ_ENTRIES)
+			break;
+
+		e = dq + rd * MVD_DISPQ_ENTRY_SZ;
+		luma_miu = READ_ONCE(*(u32 *)(e + 0x78)) << 3;
+		chroma_miu = READ_ONCE(*(u32 *)(e + 0x7c)) << 3;
+		id_l = READ_ONCE(*(u32 *)(e + 0x80));
+		id_h = READ_ONCE(*(u32 *)(e + 0x88));
+		pitch = READ_ONCE(*(u16 *)(e + 0x8c));
+		raw_w = READ_ONCE(*(u16 *)(e + 0x8e));
+		height = READ_ONCE(*(u16 *)(e + 0x90));
+		frm_idx = READ_ONCE(*(u16 *)(e + 0x94));
+		width = ALIGN(raw_w, 16);
+
+		if (!raw_w || !height || width > VDEC_MAX_WIDTH ||
+		    height > VDEC_MAX_HEIGHT || frm_idx >= 32) {
+			WRITE_ONCE(*(u32 *)(dq + 0), (rd + 1) % MVD_DISPQ_ENTRIES);
+			wmb();
+			mstar_flush_miu_pipe();
+			if (frm_idx < 32)
+				mvd_send_cmd(d, 0x6c, frm_idx, 1, 0, 0, 0);
+			continue;
+		}
+
+		if (!ctx->src_parsed ||
+		    ctx->cap_pix.width != width ||
+		    ctx->cap_pix.height != height) {
+			bool size_changed =
+				(ctx->cap_pix.width != width ||
+				 ctx->cap_pix.height != height);
+			struct v4l2_event ev = {
+				.type = V4L2_EVENT_SOURCE_CHANGE,
+				.u.src_change.changes =
+					V4L2_EVENT_SRC_CH_RESOLUTION,
+			};
+
+			ctx->src_parsed = true;
+			ctx->compose.left = 0;
+			ctx->compose.top = 0;
+			ctx->compose.width = raw_w;
+			ctx->compose.height = height;
+
+			if (!ctx->cap_streaming || size_changed) {
+				vdec_update_cap_fmt(ctx, width, height);
+				ctx->compose.width = raw_w;
+				ctx->compose.height = height;
+				v4l2_event_queue_fh(&ctx->fh, &ev);
+				if (!ctx->cap_streaming) {
+					ctx->drc_pending = true;
+					break;
+				}
+			}
+		}
+
+		if (!ctx->cap_streaming)
+			break;
+
+		dst_vbuf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+		if (!dst_vbuf)
+			break;
+
+		dst_stride = ctx->cap_pix.plane_fmt[0].bytesperline;
+		dst_size = vb2_plane_size(&dst_vbuf->vb2_buf, 0);
+		need_size = dst_stride * height * 3 / 2;
+		if (dst_size < need_size) {
+			ctx->drc_pending = true;
+			break;
+		}
+
+		dst_vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+		dst_va = vb2_plane_vaddr(&dst_vbuf->vb2_buf, 0);
+
+		{
+			u64 y_need = (u64)pitch * ALIGN(height, 32);
+			u64 uv_need = (u64)pitch * ALIGN(height / 2, 32);
+
+			if (dst_va &&
+			    luma_miu >= d->fb_miu &&
+			    chroma_miu >= d->fb_miu &&
+			    (u64)(luma_miu - d->fw_miu) + y_need <= d->pool_size &&
+			    (u64)(chroma_miu - d->fw_miu) + uv_need <= d->pool_size) {
+				const u8 *src_y = (const u8 *)d->pool_va + (luma_miu - d->fw_miu);
+				const u8 *src_uv = (const u8 *)d->pool_va + (chroma_miu - d->fw_miu);
+
+				if (ctx->cap_fmt->fourcc == V4L2_PIX_FMT_NV12_16L32) {
+					if (y_need + uv_need <= dst_size) {
+						memcpy(dst_va, src_y, y_need);
+						memcpy(dst_va + y_need, src_uv, uv_need);
+						need_size = y_need + uv_need;
+					}
+				} else {
+					untile_nv12_16x32(src_y, src_uv,
+							  dst_va,
+							  dst_va + (size_t)dst_stride * height,
+							  width, height,
+							  pitch, dst_stride);
+				}
+			} else {
+				dev_warn_ratelimited(d->dev,
+						     "MVD DPB frame out of bounds: luma=%#x chroma=%#x pitch=%u %ux%u\n",
+						     luma_miu, chroma_miu, pitch, raw_w, height);
+			}
+		}
+
+		/* Advance DispQ read pointer, bump view count and release slot */
+		{
+			u32 *vc = (u32 *)(dq + MVD_DISPQ_VIEW_CNT_OFF + frm_idx * 4);
+
+			WRITE_ONCE(*vc, READ_ONCE(*vc) + 1);
+		}
+		WRITE_ONCE(*(u32 *)(dq + 0), (rd + 1) % MVD_DISPQ_ENTRIES);
+		wmb();
+		mstar_flush_miu_pipe();
+		mvd_send_cmd(d, 0x6c, frm_idx, 1, 0, 0, 0);
+
+		dst_vbuf->vb2_buf.timestamp = ((u64)id_h << 32) | id_l;
+		dst_vbuf->sequence = ctx->cap_seq++;
+		dst_vbuf->field = V4L2_FIELD_NONE;
+		vb2_set_plane_payload(&dst_vbuf->vb2_buf, 0, need_size);
+		v4l2_m2m_buf_done(dst_vbuf, VB2_BUF_STATE_DONE);
+
+		harvested = true;
+		ctx->idle_polls = 0;
+	}
+
+	return harvested;
+}
+
 static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
 	u8 *shm = d->pool_va + VDEC_SHM_OFF;
 	bool harvested = false;
 	int budget = 16;
+
+	if (ctx->out_fmt->is_mvd)
+		return vdec_harvest_capture_mvd(ctx);
 
 	while (budget-- > 0) {
 		u8 *f = shm + SHM_DISPQ_BASE_OFF +
@@ -1589,13 +2324,23 @@ static void vdec_check_eos(struct mso9385_vdec_ctx *ctx)
 	rmb();
 	head = READ_ONCE(*(u32 *)(vbbu + 0));
 	tail = READ_ONCE(*(u32 *)(vbbu + 32));
-	decq = READ_ONCE(*(u16 *)(shm + SHM_DECQ_NUM_OFF));
-	dispq = READ_ONCE(*(u16 *)(shm + SHM_DISPQ_NUM_OFF));
+	if (ctx->out_fmt->is_mvd) {
+		u8 *dq = fw_buf + MVD_DISPQ_OFF;
+		u32 dq_rd = READ_ONCE(*(u32 *)(dq + 0));
+		u32 dq_wr = READ_ONCE(*(u32 *)(dq + 32));
 
-	if (head == tail && decq == 0 && dispq == 0) {
-		ctx->idle_polls++;
+		if (head == tail && dq_rd == dq_wr)
+			ctx->idle_polls++;
+		else
+			ctx->idle_polls = 0;
 	} else {
-		ctx->idle_polls = 0;
+		decq = READ_ONCE(*(u16 *)(shm + SHM_DECQ_NUM_OFF));
+		dispq = READ_ONCE(*(u16 *)(shm + SHM_DISPQ_NUM_OFF));
+
+		if (head == tail && decq == 0 && dispq == 0)
+			ctx->idle_polls++;
+		else
+			ctx->idle_polls = 0;
 	}
 
 	/* Wait ~40ms of idle state after DataEnd so final B-frames flush */
@@ -2310,6 +3055,15 @@ static int mso9385_vdec_probe(struct platform_device *pdev)
 	d->evd_base = vdec_ioremap_byname(pdev, "evd", true);
 	if (IS_ERR(d->evd_base))
 		return PTR_ERR(d->evd_base);
+
+	d->mvd_base = vdec_ioremap_byname(pdev, "mvd", false);
+	if (IS_ERR(d->mvd_base)) {
+		if (PTR_ERR(d->mvd_base) == -ENODEV)
+			d->mvd_base = devm_ioremap(dev, MVD_REG_FALLBACK_PA,
+						   MVD_REG_FALLBACK_SZ);
+		else
+			return PTR_ERR(d->mvd_base);
+	}
 
 	d->sram_pwr_base = vdec_ioremap_byname(pdev, "sram-pwr", false);
 	if (IS_ERR(d->sram_pwr_base))
