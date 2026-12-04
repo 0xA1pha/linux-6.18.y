@@ -789,6 +789,7 @@ struct v4l2_pix_format {
 #define V4L2_PIX_FMT_FWHT_STATELESS     v4l2_fourcc('S', 'F', 'W', 'H') /* Stateless FWHT (vicodec) */
 #define V4L2_PIX_FMT_H264_SLICE v4l2_fourcc('S', '2', '6', '4') /* H264 parsed slices */
 #define V4L2_PIX_FMT_HEVC_SLICE v4l2_fourcc('S', '2', '6', '5') /* HEVC parsed slices */
+#define V4L2_PIX_FMT_AVS        v4l2_fourcc('A', 'V', 'S', '1') /* AVS / AVS+ Annex-B access units */
 #define V4L2_PIX_FMT_AVS_SLICE  v4l2_fourcc('S', 'A', 'V', 'S') /* AVS parsed slices */
 #define V4L2_PIX_FMT_AVS2       v4l2_fourcc('A', 'V', 'S', '2') /* AVS2 Annex-B access units */
 #define V4L2_PIX_FMT_AV1_FRAME v4l2_fourcc('A', 'V', '1', 'F') /* AV1 parsed frame */

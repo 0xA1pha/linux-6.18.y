@@ -109,6 +109,18 @@
 #define CORE_REG_MIU_CFG	0x0b4
 #define CORE_REG_HVD_BBU_W1	0x0f0
 #define CORE_REG_EVD_CFG	0x100
+#define CORE_REG_VP8_BBU2_CFG	0x100
+#define CORE_REG_VP8_ES_BASE_L	0x108
+#define CORE_REG_VP8_ES_BASE_H	0x10c
+#define CORE_REG_VP8_ES_SIZE_L	0x110
+#define CORE_REG_VP8_ES_SIZE_H	0x114
+#define CORE_REG_VP8_BBU_CFG	0x120
+#define CORE_REG_VP8_NAL0_L	0x124
+#define CORE_REG_VP8_NAL0_H	0x128
+#define CORE_REG_VP8_NAL0_SIZE	0x134
+#define CORE_REG_VP8_NAL1_L	0x164
+#define CORE_REG_VP8_NAL1_H	0x168
+#define CORE_REG_VP8_NAL1_SIZE	0x174
 #define CORE_REG_HVD_BBU_W2	0x130
 #define CORE_REG_HVD_BBU_W3	0x16c
 
@@ -133,8 +145,11 @@
 
 /* VPU Firmware Codec Selection IDs */
 #define VDEC_CODEC_H264		0
+#define VDEC_CODEC_AVS		1
+#define VDEC_CODEC_VP8		4
 #define VDEC_CODEC_HEVC		7
 #define VDEC_CODEC_VP9		8
+#define VDEC_CODEC_AVS2		10
 
 /* VPU Firmware Commands */
 #define VPU_CMD_DUAL_MODE	0x0003010a
@@ -176,6 +191,25 @@
 #define VDEC_DEF_HEIGHT		720
 #define VDEC_MIN_CAP_BUFS	4
 
+/*
+ * Minimal 84-byte AVS2 Main-profile intra frame + sequence-end code used once
+ * after an EVD core soft-reset to prime the EVD AVS2 pipeline (works around an
+ * EVD cold-reset erratum where the first AVS2 picture does not commit to DRAM).
+ */
+static const u8 avs2_evd_primer[84] = {
+	0x00, 0x00, 0x01, 0xb0, 0x20, 0x4a, 0x83, 0x56,
+	0x07, 0x81, 0x22, 0x40, 0x4e, 0x24, 0x00, 0x10,
+	0x00, 0x01, 0x58, 0x26, 0x45, 0x10, 0x1a, 0x41,
+	0x1d, 0x02, 0x49, 0x13, 0x40, 0x94, 0x49, 0x90,
+	0x25, 0x89, 0x06, 0x10, 0xd0, 0xa2, 0x09, 0x02,
+	0x29, 0x12, 0x43, 0x84, 0x23, 0x08, 0x00, 0x00,
+	0x01, 0xb3, 0x00, 0x00, 0xff, 0xff, 0x00, 0x11,
+	0x03, 0x28, 0x0c, 0x00, 0x00, 0x01, 0x00, 0x00,
+	0x5a, 0x3a, 0xc0, 0x60, 0x40, 0x28, 0xa0, 0x00,
+	0x00, 0x02, 0x00, 0x00, 0x02, 0x06, 0x5e, 0x02,
+	0x00, 0x00, 0x01, 0xb1,
+};
+
 struct mso9385_vdec_fmt {
 	u32 fourcc;
 	u8 codec_sel;
@@ -200,6 +234,24 @@ static const struct mso9385_vdec_fmt vdec_out_fmts[] = {
 		.fourcc = V4L2_PIX_FMT_VP9,
 		.codec_sel = VDEC_CODEC_VP9,
 		.is_evd = true,
+		.is_output = true,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_AVS2,
+		.codec_sel = VDEC_CODEC_AVS2,
+		.is_evd = true,
+		.is_output = true,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_AVS,
+		.codec_sel = VDEC_CODEC_AVS,
+		.is_evd = false,
+		.is_output = true,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_VP8,
+		.codec_sel = VDEC_CODEC_VP8,
+		.is_evd = false,
 		.is_output = true,
 	},
 };
@@ -249,6 +301,7 @@ struct mso9385_vdec_dev {
 
 	struct workqueue_struct *wq;
 	struct mso9385_vdec_ctx *active_ctx;
+	bool evd_avs2_primed;
 };
 
 struct mso9385_vdec_ctx {
@@ -548,8 +601,22 @@ static int vdec_send_cmd_dram(struct mso9385_vdec_dev *d, u32 cmd, u32 arg,
 	return 0;
 }
 
+static void evd_soft_reset(struct mso9385_vdec_dev *d)
+{
+	int i;
+
+	core_w16(d->evd_base, CORE_REG_CTRL,
+		 core_r16(d->evd_base, CORE_REG_CTRL) | BIT(0));
+	for (i = 0; i < 1000; i++) {
+		if (core_r16(d->evd_base, CORE_REG_CTRL) & BIT(2))
+			break;
+		udelay(2);
+	}
+	d->evd_avs2_primed = false;
+}
+
 static void hvd_evd_init_hw(struct mso9385_vdec_dev *d, u8 codec_sel,
-			    bool is_evd)
+			    bool is_evd, bool reset_evd)
 {
 	void __iomem *base = is_evd ? d->evd_base : d->hvd_base;
 	u16 v;
@@ -599,23 +666,44 @@ static void hvd_evd_init_hw(struct mso9385_vdec_dev *d, u8 codec_sel,
 		 core_r16(d->hvd_base, CORE_REG_MIU_CFG) & ~0x5);
 
 	/* EVD core reset & control bits */
-	v = core_r16(d->evd_base, CORE_REG_CTRL);
-	v |= BIT(0) | BIT(6) | BIT(10);
-	v &= ~(BIT(5) | BIT(8) | BIT(11));
-	if (codec_sel == VDEC_CODEC_HEVC)
-		v |= BIT(8);
-	core_w16(d->evd_base, CORE_REG_CTRL, v);
+	if (reset_evd) {
+		v = BIT(0) | BIT(6) | BIT(10);
+		if (codec_sel == VDEC_CODEC_HEVC)
+			v |= BIT(8);
+		core_w16(d->evd_base, CORE_REG_CTRL, v);
+		evd_soft_reset(d);
+	} else {
+		v = core_r16(d->evd_base, CORE_REG_CTRL);
+		v &= ~(BIT(0) | BIT(8));
+		v |= BIT(6) | BIT(10);
+		if (codec_sel == VDEC_CODEC_HEVC)
+			v |= BIT(8);
+		core_w16(d->evd_base, CORE_REG_CTRL, v);
+	}
 	core_w16(d->evd_base, CORE_REG_MIU_CFG,
 		 core_r16(d->evd_base, CORE_REG_MIU_CFG) & ~0x5);
 	core_w16(d->evd_base, CORE_REG_EVD_CFG, 2);
 
-	/* Program ES bitstream buffer base & size (8-byte units) for BBU 0 */
+	/* Program ES bitstream buffer base & size (8-byte units) */
 	core_w16(base, CORE_REG_ES_BASE_L, (d->es_miu >> 3) & 0xffff);
 	core_w16(base, CORE_REG_ES_BASE_H, (d->es_miu >> 19) & 0xffff);
 	core_w16(base, CORE_REG_ES_SIZE_L, (VDEC_ES_SIZE >> 3) & 0xffff);
 	core_w16(base, CORE_REG_ES_SIZE_H, (VDEC_ES_SIZE >> 19) & 0xffff);
 	core_w16(base, CORE_REG_BBU_CFG,
 		 core_r16(base, CORE_REG_BBU_CFG) & ~(BIT(8) | 0x0e00));
+	if (codec_sel == VDEC_CODEC_VP8) {
+		core_w16(d->hvd_base, CORE_REG_VP8_ES_BASE_L,
+			 (d->es_miu >> 3) & 0xffff);
+		core_w16(d->hvd_base, CORE_REG_VP8_ES_BASE_H,
+			 (d->es_miu >> 19) & 0xffff);
+		core_w16(d->hvd_base, CORE_REG_VP8_ES_SIZE_L,
+			 (VDEC_ES_SIZE >> 3) & 0xffff);
+		core_w16(d->hvd_base, CORE_REG_VP8_ES_SIZE_H,
+			 (VDEC_ES_SIZE >> 19) & 0xffff);
+		core_w16(d->hvd_base, CORE_REG_VP8_BBU_CFG,
+			 (core_r16(d->hvd_base, CORE_REG_VP8_BBU_CFG) & ~0x0700) |
+			 0x0800);
+	}
 
 	/* Mask interrupts initially until session is ready */
 	core_w16(d->hvd_base, CORE_REG_ISR_CTRL,
@@ -663,7 +751,7 @@ static int vdec_load_firmware_cache(struct mso9385_vdec_dev *d)
 	return 0;
 }
 
-static int vdec_hw_start(struct mso9385_vdec_ctx *ctx)
+static int vdec_hw_boot_task(struct mso9385_vdec_ctx *ctx, bool reset_evd)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
 	const struct mso9385_vdec_fmt *fmt = ctx->out_fmt;
@@ -673,10 +761,6 @@ static int vdec_hw_start(struct mso9385_vdec_ctx *ctx)
 	u32 nal_off, nal_miu, st = 0;
 	int i, ret;
 
-	ret = vdec_load_firmware_cache(d);
-	if (ret)
-		return ret;
-
 	/* Clear FW + ShareMem region and copy VPU-R2 firmware image */
 	memset(fw_buf, 0, VDEC_FW_MAX_SIZE + VDEC_SHM_SIZE);
 	memcpy(fw_buf, d->fw_cache, d->fw_size);
@@ -685,7 +769,7 @@ static int vdec_hw_start(struct mso9385_vdec_ctx *ctx)
 	vpu_sw_rst(d);
 	vpu_init_clocks(d);
 	vpu_cpu_setting(d, d->fw_miu);
-	hvd_evd_init_hw(d, fmt->codec_sel, fmt->is_evd);
+	hvd_evd_init_hw(d, fmt->codec_sel, fmt->is_evd, reset_evd);
 
 	/* 2. Populate VPU boot header */
 	*(u8 *)(fw_buf + 202) = 1;
@@ -713,10 +797,12 @@ static int vdec_hw_start(struct mso9385_vdec_ctx *ctx)
 	*(u8 *)(shm + 3356) = 1;
 	*(u8 *)(shm + 3358) = 1;
 	*(u8 *)(shm + 3563) = 0xff;
-	*(u8 *)(shm + 3419) = 0xc4;		/* DispQ publish (0xc0) + disable MFCodec (0x04) */
+	*(u8 *)(shm + 3419) = 0xc4;
 	*(u8 *)(shm + 3733) = 1;
 	*(u32 *)(shm + 3940) = 0;		/* MIU0 */
 	*(u16 *)(shm + 4068) = 0x120;
+	if (fmt->is_evd)
+		*(u16 *)(shm + 4070) = 0x120;
 
 	/* DRAM CMDQ bootstrap fields */
 	*(u32 *)(fw_buf + 0x115400 + 64) = d->fw_miu;
@@ -803,9 +889,27 @@ static int vdec_hw_start(struct mso9385_vdec_ctx *ctx)
 	/* 7. Program NAL table address & size */
 	nal_off = READ_ONCE(*(u32 *)(shm + SHM_NAL_OFF_FIELD));
 	nal_miu = d->fw_miu + nal_off;
-	core_w16(core_base, CORE_REG_NAL_BASE_L, (nal_miu >> 3) & 0xffff);
-	core_w16(core_base, CORE_REG_NAL_BASE_H, (nal_miu >> 19) & 0xffff);
-	core_w16(core_base, CORE_REG_NAL_SIZE, 0x1ff);
+	if (fmt->codec_sel == VDEC_CODEC_VP8) {
+		u32 nal_miu2 = nal_miu + 0x1000;
+
+		core_w16(d->hvd_base, CORE_REG_VP8_BBU2_CFG, 2);
+		core_w16(d->hvd_base, CORE_REG_VP8_NAL0_L,
+			 (nal_miu >> 3) & 0xffff);
+		core_w16(d->hvd_base, CORE_REG_VP8_NAL0_H,
+			 (nal_miu >> 19) & 0xffff);
+		core_w16(d->hvd_base, CORE_REG_VP8_NAL0_SIZE, 0x1ff);
+		core_w16(d->hvd_base, CORE_REG_VP8_NAL1_L,
+			 (nal_miu2 >> 3) & 0xffff);
+		core_w16(d->hvd_base, CORE_REG_VP8_NAL1_H,
+			 (nal_miu2 >> 19) & 0xffff);
+		core_w16(d->hvd_base, CORE_REG_VP8_NAL1_SIZE, 0x1ff);
+	} else {
+		core_w16(core_base, CORE_REG_NAL_BASE_L,
+			 (nal_miu >> 3) & 0xffff);
+		core_w16(core_base, CORE_REG_NAL_BASE_H,
+			 (nal_miu >> 19) & 0xffff);
+		core_w16(core_base, CORE_REG_NAL_SIZE, 0x1ff);
+	}
 
 	/* 8. Send CodecKey + TaskStart */
 	ret = vdec_send_cmd_mbox(d, VPU_CMD_CODEC_KEY,
@@ -851,11 +955,6 @@ static int vdec_hw_start(struct mso9385_vdec_ctx *ctx)
 	ctx->idle_polls = 0;
 	ctx->data_end_sent = false;
 	ctx->eos_sent = false;
-	ctx->hw_started = true;
-
-	dev_dbg(d->dev, "VPU started codec=%u (%.4s) fb=%u MiB dispq=%u\n",
-		fmt->codec_sel, (const char *)&fmt->fourcc,
-		d->fb_size >> 20, ctx->dispq_size);
 	return 0;
 
 err_stop:
@@ -864,22 +963,47 @@ err_stop:
 	return ret;
 }
 
-static void vdec_hw_stop(struct mso9385_vdec_ctx *ctx)
+/*
+ * After an EVD core soft-reset (CORE_REG_CTRL BIT(0)), the EVD hardware skips
+ * DRAM frame writes on the very first AVS2 picture. Decode a tiny 64x64 black
+ * AVS2 I-frame once to prime the EVD pipeline, then restart VPU-R2 without
+ * resetting EVD so the real AVS2 stream decodes frame 0 bit-exactly.
+ */
+static int vdec_evd_prime_avs2(struct mso9385_vdec_ctx *ctx)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
 	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
+	u8 *es_buf = d->pool_va + VDEC_ES_OFF;
 	u8 *shm = d->pool_va + VDEC_SHM_OFF;
-	int i;
+	u8 *vbbu;
+	int i, ret;
 
-	if (!ctx->hw_started)
-		return;
+	ret = vdec_hw_boot_task(ctx, true);
+	if (ret)
+		return ret;
 
-	if (ctx->cap_seq == 0 && ctx->out_seq > 0) {
-		u16 err = *(u16 *)(shm + SHM_ERR_CODE_OFF);
+	vbbu = fw_buf + ctx->vbbu_off;
+	memcpy(es_buf, avs2_evd_primer, sizeof(avs2_evd_primer));
+	wmb();
+	mstar_flush_miu_pipe();
 
-		if (err)
-			dev_warn(d->dev, "VPU stopped with 0 frames (codec=%u err=%#x)\n",
-				 ctx->out_fmt->codec_sel, err);
+	*(u32 *)(vbbu + 72) = 0;
+	*(u32 *)(vbbu + 76) = sizeof(avs2_evd_primer);
+	*(u64 *)(vbbu + 80) = 0;
+	*(u32 *)(vbbu + 88) = 0;
+	*(u32 *)(vbbu + 92) = 0;
+	wmb();
+	mstar_flush_miu_pipe();
+	WRITE_ONCE(*(u32 *)(vbbu + 0), 1);
+	wmb();
+	mstar_flush_miu_pipe();
+	vdec_send_cmd_dram(d, HVD_CMD_DATA_END, 1, 0);
+
+	for (i = 0; i < 100; i++) {
+		rmb();
+		if (READ_ONCE(*(u32 *)(shm + SHM_DISPQ_BASE_OFF + 36)) == 1)
+			break;
+		usleep_range(500, 1000);
 	}
 
 	vdec_send_cmd_mbox(d, VPU_CMD_TASK_DELETE, 0, 0);
@@ -889,6 +1013,80 @@ static void vdec_hw_stop(struct mso9385_vdec_ctx *ctx)
 			break;
 		usleep_range(500, 1000);
 	}
+	vpu_sw_rst(d);
+	d->evd_avs2_primed = true;
+	return 0;
+}
+
+static int vdec_hw_start(struct mso9385_vdec_ctx *ctx)
+{
+	struct mso9385_vdec_dev *d = ctx->dev;
+	const struct mso9385_vdec_fmt *fmt = ctx->out_fmt;
+	bool reset_evd;
+	int ret;
+
+	ret = vdec_load_firmware_cache(d);
+	if (ret)
+		return ret;
+
+	if (fmt->codec_sel == VDEC_CODEC_AVS2 && !d->evd_avs2_primed) {
+		ret = vdec_evd_prime_avs2(ctx);
+		if (ret)
+			return ret;
+	}
+
+	reset_evd = !(fmt->codec_sel == VDEC_CODEC_AVS2 && d->evd_avs2_primed);
+	ret = vdec_hw_boot_task(ctx, reset_evd);
+	if (ret)
+		return ret;
+
+	ctx->hw_started = true;
+	dev_dbg(d->dev, "VPU started codec=%u (%.4s) fb=%u MiB dispq=%u\n",
+		fmt->codec_sel, (const char *)&fmt->fourcc,
+		d->fb_size >> 20, ctx->dispq_size);
+	return 0;
+}
+
+static void vdec_hw_stop(struct mso9385_vdec_ctx *ctx)
+{
+	struct mso9385_vdec_dev *d = ctx->dev;
+	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
+	u8 *shm = d->pool_va + VDEC_SHM_OFF;
+	int i;
+	u16 v;
+
+	if (!ctx->hw_started)
+		return;
+
+	if (ctx->cap_seq == 0 && ctx->out_seq > 0) {
+		u16 err = READ_ONCE(*(u16 *)(shm + SHM_ERR_CODE_OFF));
+		u32 fw_st = READ_ONCE(*(u32 *)(shm + SHM_FW_STATE_OFF));
+		u16 decq = READ_ONCE(*(u16 *)(shm + SHM_DECQ_NUM_OFF));
+		u16 dispq = READ_ONCE(*(u16 *)(shm + SHM_DISPQ_NUM_OFF));
+
+		dev_dbg(d->dev,
+			"VPU stopped with 0 frames (codec=%u err=%#x fw_st=%#x decq=%u dispq=%u)\n",
+			ctx->out_fmt->codec_sel, err, fw_st, decq, dispq);
+	}
+
+	vdec_send_cmd_mbox(d, VPU_CMD_TASK_DELETE, 0, 0);
+	for (i = 0; i < 200; i++) {
+		rmb();
+		if (READ_ONCE(fw_buf[48]) == 0)
+			break;
+		usleep_range(500, 1000);
+	}
+
+	/*
+	 * Keep EVD primed across healthy AVS2 sessions; reset EVD on other
+	 * codecs or if an AVS2 session failed to produce any frames.
+	 */
+	if (ctx->out_fmt->codec_sel != VDEC_CODEC_AVS2 ||
+	    (ctx->cap_seq == 0 && ctx->out_seq > 0))
+		evd_soft_reset(d);
+
+	v = core_r16(d->hvd_base, CORE_REG_CTRL) | BIT(0);
+	core_w16(d->hvd_base, CORE_REG_CTRL, v);
 
 	vpu_sw_rst(d);
 	vpu_gate_clocks(d);
@@ -1149,20 +1347,28 @@ static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 		ctx->last_pts_ns = ts_ns;
 
 		if (src_va && payload <= VDEC_ES_SIZE - es_off) {
+			u32 vbbu_len = payload;
+
 			memcpy(es_buf + es_off, src_va, payload);
+			/* AVS/AVS+ hardware requires minimum 16-byte VBBU packet */
+			if (ctx->out_fmt->codec_sel == VDEC_CODEC_AVS &&
+			    payload < 16 && es_off + 16 <= VDEC_ES_SIZE) {
+				memset(es_buf + es_off + payload, 0, 16 - payload);
+				vbbu_len = 16;
+			}
 			wmb();
 			mstar_flush_miu_pipe();
 
 			ent = vbbu + head * 32;
 			*(u32 *)(ent + 72) = es_off;
-			*(u32 *)(ent + 76) = payload;
+			*(u32 *)(ent + 76) = vbbu_len;
 			*(u64 *)(ent + 80) = div_u64(ts_ns, 1000);
 			*(u32 *)(ent + 88) = lower_32_bits(ts_ns);
 			*(u32 *)(ent + 92) = upper_32_bits(ts_ns);
 			wmb();
 			mstar_flush_miu_pipe();
 
-			ctx->es_wptr = es_off + ALIGN(payload, 16);
+			ctx->es_wptr = es_off + ALIGN(vbbu_len, 16);
 			if (ctx->es_wptr >= VDEC_ES_SIZE)
 				ctx->es_wptr = 0;
 			ctx->vbbu_end_off[head] = ctx->es_wptr;
