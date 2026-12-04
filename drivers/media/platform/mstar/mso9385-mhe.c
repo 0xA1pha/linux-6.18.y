@@ -35,6 +35,8 @@
 
 #include <soc/mstar/miu.h>
 
+#include "mso9385-rc.h"
+
 #define MHE_NAME		"mso9385-mhe"
 #define MIU0_CPU_OFFSET		0x20000000ULL
 #define MIU0_MAX_BUS_ADDR	0x40000000ULL
@@ -187,9 +189,9 @@ struct mso9385_mhe_ctx {
 	u32 i_qp;
 	u32 p_qp;
 	u32 gop_size;
-	u32 bitrate;
 	bool prepend_vps_sps_pps;
 	bool force_keyframe;
+	struct mso9385_rc rc;
 
 	/* Per-stream state */
 	u32 frame_idx;
@@ -197,6 +199,8 @@ struct mso9385_mhe_ctx {
 	u32 cap_seq;
 	u32 out_seq;
 	bool bufs_allocated;
+	u32 scratch_w;
+	u32 scratch_h;
 
 	/* Contiguous internal scratch pool in MIU0 CMA */
 	void *pool_va;
@@ -209,6 +213,7 @@ struct mso9385_mhe_ctx {
 	u32 curr_dst_miu;
 	u32 curr_obuf_start;
 	u32 curr_dst_size;
+	u32 curr_qp;
 	bool curr_is_idr;
 };
 
@@ -345,9 +350,21 @@ static u32 hevc_emit_nal(u8 *dst, u32 dst_max, u8 nal_type,
 	return pos;
 }
 
-static void hevc_write_ptl(struct hevc_bs *bs, u32 width, u32 height)
+static void hevc_write_ptl(struct hevc_bs *bs, const struct mso9385_mhe_ctx *ctx)
 {
-	u32 level_idc = (width * height > 1280 * 736) ? 120 : 93; /* L4.0 / L3.1 */
+	u32 width = ctx->src_pix.width;
+	u32 height = ctx->src_pix.height;
+	u32 fps_num = ctx->rc.tpf_den ? ctx->rc.tpf_den : 30;
+	u32 fps_den = ctx->rc.tpf_num ? ctx->rc.tpf_num : 1;
+	u64 pps = div64_u64((u64)width * height * fps_num, fps_den);
+	u32 level_idc;
+
+	if (width * height <= 1280 * 736 && pps <= 33423360ULL)
+		level_idc = 93;		/* Level 3.1 */
+	else if (pps <= 66846720ULL)
+		level_idc = 120;	/* Level 4.0 */
+	else
+		level_idc = 123;	/* Level 4.1 */
 
 	bs_write_bits(bs, 0, 2);		/* general_profile_space = 0 */
 	bs_write_bits(bs, 0, 1);		/* general_tier_flag = 0 (Main) */
@@ -381,7 +398,7 @@ static u32 hevc_build_vps_sps_pps(const struct mso9385_mhe_ctx *ctx,
 	bs_write_bits(&bs, 0, 3);		/* vps_max_sub_layers_minus1 */
 	bs_write_bits(&bs, 1, 1);		/* vps_temporal_id_nesting_flag */
 	bs_write_bits(&bs, 0xffff, 16);		/* vps_reserved_0xffff_16bits */
-	hevc_write_ptl(&bs, w, h);
+	hevc_write_ptl(&bs, ctx);
 	bs_write_bits(&bs, 1, 1);		/* vps_sub_layer_ordering_info_present */
 	bs_write_ue(&bs, 1);			/* vps_max_dec_pic_buffering_minus1[0] */
 	bs_write_ue(&bs, 0);			/* vps_max_num_reorder_pics[0] */
@@ -399,7 +416,7 @@ static u32 hevc_build_vps_sps_pps(const struct mso9385_mhe_ctx *ctx,
 	bs_write_bits(&bs, 0, 4);		/* sps_video_parameter_set_id */
 	bs_write_bits(&bs, 0, 3);		/* sps_max_sub_layers_minus1 */
 	bs_write_bits(&bs, 1, 1);		/* sps_temporal_id_nesting_flag */
-	hevc_write_ptl(&bs, w, h);
+	hevc_write_ptl(&bs, ctx);
 	bs_write_ue(&bs, 0);			/* sps_seq_parameter_set_id */
 	bs_write_ue(&bs, 1);			/* chroma_format_idc = 1 (4:2:0) */
 	bs_write_ue(&bs, w);			/* pic_width_in_luma_samples */
@@ -614,6 +631,8 @@ static void mhe_free_scratch_pool(struct mso9385_mhe_ctx *ctx)
 		ctx->pool_va = NULL;
 	}
 	ctx->pool_size = 0;
+	ctx->scratch_w = 0;
+	ctx->scratch_h = 0;
 	ctx->bufs_allocated = false;
 }
 
@@ -624,8 +643,12 @@ static int mhe_alloc_scratch_pool(struct mso9385_mhe_ctx *ctx)
 	u32 base_miu;
 	int ret;
 
-	if (ctx->bufs_allocated)
-		return 0;
+	if (ctx->bufs_allocated) {
+		if (ctx->scratch_w == ctx->src_pix.width &&
+		    ctx->scratch_h == ctx->src_pix.height)
+			return 0;
+		mhe_free_scratch_pool(ctx);
+	}
 
 	mhe_compute_layout(ctx->src_pix.width, ctx->src_pix.height, 0, &tmp);
 
@@ -643,6 +666,8 @@ static int mhe_alloc_scratch_pool(struct mso9385_mhe_ctx *ctx)
 	}
 
 	ctx->pool_size = tmp.total_size;
+	ctx->scratch_w = ctx->src_pix.width;
+	ctx->scratch_h = ctx->src_pix.height;
 	mhe_compute_layout(ctx->src_pix.width, ctx->src_pix.height,
 			   base_miu, &ctx->layout);
 	memset(ctx->pool_va, 0, ctx->pool_size);
@@ -744,12 +769,15 @@ static void mhe_program_and_fire(struct mso9385_mhe_ctx *ctx,
 	hev_w16(d, HEV_REG_CTRL, 0x0000);
 	hev_w16(d, HEV_REG_CTRL, 0x0002);
 
-	/* Picture & input parameters (linear NV12) */
+	/* Picture & input parameters (linear NV12/NV12M) */
 	hev_w16(d, HEV_REG_MODE, is_idr ? 0x0002 : 0x0012);
 	hev_w16(d, HEV_REG_PIC_W_M1, w - 1);
 	hev_w16(d, HEV_REG_PIC_H_M1, h - 1);
-	hev_w16(d, HEV_REG_STRIDE_Y, w);
-	hev_w16(d, HEV_REG_STRIDE_C, w);
+	hev_w16(d, HEV_REG_STRIDE_Y, ctx->src_pix.plane_fmt[0].bytesperline);
+	hev_w16(d, HEV_REG_STRIDE_C,
+		(ctx->src_pix.num_planes == 2) ?
+		ctx->src_pix.plane_fmt[1].bytesperline :
+		ctx->src_pix.plane_fmt[0].bytesperline);
 	hev_w16(d, HEV_REG_CUR_Y_L, cur_y_miu & 0xffff);
 	hev_w16(d, HEV_REG_CUR_Y_H, cur_y_miu >> 16);
 	hev_w16(d, HEV_REG_CUR_UV_L, cur_uv_miu & 0xffff);
@@ -784,7 +812,7 @@ static void mhe_program_and_fire(struct mso9385_mhe_ctx *ctx,
 	/* Fixed-QP mode (cu_qp_delta disabled) + CTU boundary + GN/ColMV */
 	hev_w16(d, HEV_REG_RC_EN, 0x0000);
 	hev_w16(d, 0x34, 0x0000);
-	hev_w16(d, HEV_REG_CTU_RIGHT, DIV_ROUND_UP(ctx->crop_w, 32) - 1);
+	hev_w16(d, HEV_REG_CTU_RIGHT, ctu_w - 1);
 	hev_w16(d, HEV_REG_GN_L, l->gn & 0xffff);
 	hev_w16(d, HEV_REG_GN_H, l->gn >> 16);
 	hev_w16(d, HEV_REG_COLMV_REF_L, (l->colmv[ref_idx] & 0xffff) | BIT(0));
@@ -997,6 +1025,15 @@ static void mhe_job_work_fn(struct work_struct *work)
 			dst_vb->flags |= V4L2_BUF_FLAG_KEYFRAME;
 		else
 			dst_vb->flags |= V4L2_BUF_FLAG_PFRAME;
+		if (v4l2_m2m_is_last_draining_src_buf(ctx->fh.m2m_ctx, src_vb)) {
+			const struct v4l2_event eos_ev = {
+				.type = V4L2_EVENT_EOS,
+			};
+
+			dst_vb->flags |= V4L2_BUF_FLAG_LAST;
+			v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
+			v4l2_event_queue_fh(&ctx->fh, &eos_ev);
+		}
 		src_vb->sequence = ctx->out_seq++;
 		dst_vb->sequence = ctx->cap_seq++;
 		vb2_set_plane_payload(&dst_vb->vb2_buf, 0, total_bytes);
@@ -1005,6 +1042,8 @@ static void mhe_job_work_fn(struct work_struct *work)
 	}
 
 	if (state == VB2_BUF_STATE_DONE) {
+		mso9385_rc_update(&ctx->rc, ctx->gop_size,
+				  ctx->curr_is_idr, total_bytes);
 		ctx->frame_idx++;
 		ctx->poc++;
 	}
@@ -1046,6 +1085,16 @@ static void mhe_device_run(void *priv)
 	ret = mhe_dma_to_miu0(d, dst_dma, &dst_miu);
 	if (ret)
 		goto err_fail;
+	if (ctx->src_pix.num_planes == 2) {
+		dma_addr_t uv_dma = vb2_dma_contig_plane_dma_addr(&src_vb->vb2_buf, 1);
+
+		ret = mhe_dma_to_miu0(d, uv_dma, &cur_uv_miu);
+		if (ret)
+			goto err_fail;
+	} else {
+		cur_uv_miu = src_miu + ctx->src_pix.plane_fmt[0].bytesperline *
+				       ctx->src_pix.height;
+	}
 
 	is_idr = (ctx->frame_idx == 0) ||
 		 (ctx->gop_size <= 1) ||
@@ -1057,10 +1106,14 @@ static void mhe_device_run(void *priv)
 		ctx->poc = 0;
 
 	poc = ctx->poc;
-	qp = is_idr ? ctx->i_qp : ctx->p_qp;
+	qp = mso9385_rc_pick_qp(&ctx->rc,
+				ctx->src_pix.width, ctx->src_pix.height,
+				ctx->gop_size, is_idr,
+				ctx->i_qp, ctx->p_qp, 106);
+	ctx->curr_qp = qp;
 
-	/* Emit optional VPS+SPS+PPS on IDR, then 16-byte-aligned slice header */
-	if (is_idr && ctx->prepend_vps_sps_pps)
+	/* Emit VPS+SPS+PPS on frame 0 and optionally on every IDR */
+	if (is_idr && (ctx->prepend_vps_sps_pps || ctx->frame_idx == 0))
 		prefix_len = hevc_build_vps_sps_pps(ctx, dst_va, dst_size);
 
 	slice_len = hevc_build_slice_header(slice_hdr, sizeof(slice_hdr),
@@ -1076,8 +1129,6 @@ static void mhe_device_run(void *priv)
 	if (pad)
 		memset(dst_va + prefix_len, 0, pad);
 	memcpy(dst_va + prefix_len + pad, slice_hdr, slice_len);
-
-	cur_uv_miu = src_miu + ctx->src_pix.width * ctx->src_pix.height;
 
 	ctx->curr_hdr_len = aligned_hdr_len;
 	ctx->curr_dst_miu = dst_miu;
@@ -1119,38 +1170,64 @@ static const struct v4l2_m2m_ops mhe_m2m_ops = {
 
 static void mhe_fill_src_fmt(struct v4l2_pix_format_mplane *pix, u32 w, u32 h)
 {
-	w = clamp_t(u32, ALIGN(w, MHE_ALIGN), MHE_MIN_WIDTH, MHE_MAX_WIDTH);
-	h = clamp_t(u32, ALIGN(h, MHE_ALIGN), MHE_MIN_HEIGHT, MHE_MAX_HEIGHT);
+	bool is_m = (pix->pixelformat == V4L2_PIX_FMT_NV12M);
+	u32 colorspace = pix->colorspace ? pix->colorspace : V4L2_COLORSPACE_REC709;
+	u8 ycbcr_enc = pix->ycbcr_enc;
+	u8 quantization = pix->quantization;
+	u8 xfer_func = pix->xfer_func;
+
+	w = clamp_t(u32, ALIGN(w ? w : MHE_DEF_WIDTH, MHE_ALIGN),
+		    MHE_MIN_WIDTH, MHE_MAX_WIDTH);
+	h = clamp_t(u32, ALIGN(h ? h : MHE_DEF_HEIGHT, MHE_ALIGN),
+		    MHE_MIN_HEIGHT, MHE_MAX_HEIGHT);
 
 	memset(pix, 0, sizeof(*pix));
 	pix->width = w;
 	pix->height = h;
-	pix->pixelformat = V4L2_PIX_FMT_NV12;
+	pix->pixelformat = is_m ? V4L2_PIX_FMT_NV12M : V4L2_PIX_FMT_NV12;
 	pix->field = V4L2_FIELD_NONE;
-	pix->colorspace = V4L2_COLORSPACE_REC709;
-	pix->num_planes = 1;
-	pix->plane_fmt[0].bytesperline = w;
-	pix->plane_fmt[0].sizeimage = w * h * 3 / 2;
+	pix->colorspace = colorspace;
+	pix->ycbcr_enc = ycbcr_enc;
+	pix->quantization = quantization;
+	pix->xfer_func = xfer_func;
+	if (is_m) {
+		pix->num_planes = 2;
+		pix->plane_fmt[0].bytesperline = w;
+		pix->plane_fmt[0].sizeimage = w * h;
+		pix->plane_fmt[1].bytesperline = w;
+		pix->plane_fmt[1].sizeimage = w * h / 2;
+	} else {
+		pix->num_planes = 1;
+		pix->plane_fmt[0].bytesperline = w;
+		pix->plane_fmt[0].sizeimage = w * h * 3 / 2;
+	}
 }
 
 static void mhe_fill_dst_fmt(struct v4l2_pix_format_mplane *pix,
 			     u32 w, u32 h, u32 sizeimage)
 {
-	u32 min_sz;
+	u32 colorspace = pix->colorspace ? pix->colorspace : V4L2_COLORSPACE_REC709;
+	u8 ycbcr_enc = pix->ycbcr_enc;
+	u8 quantization = pix->quantization;
+	u8 xfer_func = pix->xfer_func;
+	u32 sz;
 
 	w = clamp_t(u32, ALIGN(w, MHE_ALIGN), MHE_MIN_WIDTH, MHE_MAX_WIDTH);
 	h = clamp_t(u32, ALIGN(h, MHE_ALIGN), MHE_MIN_HEIGHT, MHE_MAX_HEIGHT);
-	min_sz = max_t(u32, ALIGN(w * h, 4096), 256 * 1024);
+	sz = clamp_t(u32, sizeimage, max_t(u32, SZ_512K, w * h), SZ_4M);
 
 	memset(pix, 0, sizeof(*pix));
 	pix->width = w;
 	pix->height = h;
 	pix->pixelformat = V4L2_PIX_FMT_HEVC;
 	pix->field = V4L2_FIELD_NONE;
-	pix->colorspace = V4L2_COLORSPACE_REC709;
+	pix->colorspace = colorspace;
+	pix->ycbcr_enc = ycbcr_enc;
+	pix->quantization = quantization;
+	pix->xfer_func = xfer_func;
 	pix->num_planes = 1;
 	pix->plane_fmt[0].bytesperline = 0;
-	pix->plane_fmt[0].sizeimage = max(min_sz, ALIGN(sizeimage, 4096));
+	pix->plane_fmt[0].sizeimage = ALIGN(sz, 4096);
 }
 
 /* --------------------------------------------------------------------------
@@ -1169,10 +1246,16 @@ static int mhe_querycap(struct file *file, void *priv,
 static int mhe_enum_fmt_out(struct file *file, void *priv,
 			    struct v4l2_fmtdesc *f)
 {
-	if (f->index != 0)
+	switch (f->index) {
+	case 0:
+		f->pixelformat = V4L2_PIX_FMT_NV12;
+		return 0;
+	case 1:
+		f->pixelformat = V4L2_PIX_FMT_NV12M;
+		return 0;
+	default:
 		return -EINVAL;
-	f->pixelformat = V4L2_PIX_FMT_NV12;
-	return 0;
+	}
 }
 
 static int mhe_enum_fmt_cap(struct file *file, void *priv,
@@ -1191,6 +1274,7 @@ static int mhe_enum_framesizes(struct file *file, void *priv,
 	if (fsize->index != 0)
 		return -EINVAL;
 	if (fsize->pixel_format != V4L2_PIX_FMT_NV12 &&
+	    fsize->pixel_format != V4L2_PIX_FMT_NV12M &&
 	    fsize->pixel_format != V4L2_PIX_FMT_HEVC)
 		return -EINVAL;
 
@@ -1236,10 +1320,10 @@ static int mhe_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct mso9385_mhe_ctx *ctx = file_to_ctx(file);
 	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
-	u32 req_w = clamp_t(u32, f->fmt.pix_mp.width,
-			    MHE_MIN_WIDTH, MHE_MAX_WIDTH) & ~1U;
-	u32 req_h = clamp_t(u32, f->fmt.pix_mp.height,
-			    MHE_MIN_HEIGHT, MHE_MAX_HEIGHT) & ~1U;
+	u32 raw_w = f->fmt.pix_mp.width ? f->fmt.pix_mp.width : MHE_DEF_WIDTH;
+	u32 raw_h = f->fmt.pix_mp.height ? f->fmt.pix_mp.height : MHE_DEF_HEIGHT;
+	u32 req_w = clamp_t(u32, raw_w, MHE_MIN_WIDTH, MHE_MAX_WIDTH) & ~1U;
+	u32 req_h = clamp_t(u32, raw_h, MHE_MIN_HEIGHT, MHE_MAX_HEIGHT) & ~1U;
 
 	if (vb2_is_busy(vq))
 		return -EBUSY;
@@ -1248,6 +1332,10 @@ static int mhe_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	ctx->src_pix = f->fmt.pix_mp;
 	ctx->crop_w = req_w;
 	ctx->crop_h = req_h;
+	ctx->dst_pix.colorspace = ctx->src_pix.colorspace;
+	ctx->dst_pix.ycbcr_enc = ctx->src_pix.ycbcr_enc;
+	ctx->dst_pix.quantization = ctx->src_pix.quantization;
+	ctx->dst_pix.xfer_func = ctx->src_pix.xfer_func;
 	mhe_fill_dst_fmt(&ctx->dst_pix, ctx->src_pix.width, ctx->src_pix.height,
 			 ctx->dst_pix.plane_fmt[0].sizeimage);
 	return 0;
@@ -1261,10 +1349,87 @@ static int mhe_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	if (vb2_is_busy(vq))
 		return -EBUSY;
 
+	f->fmt.pix_mp.colorspace = ctx->src_pix.colorspace;
+	f->fmt.pix_mp.ycbcr_enc = ctx->src_pix.ycbcr_enc;
+	f->fmt.pix_mp.quantization = ctx->src_pix.quantization;
+	f->fmt.pix_mp.xfer_func = ctx->src_pix.xfer_func;
 	mhe_fill_dst_fmt(&f->fmt.pix_mp,
 			 ctx->src_pix.width, ctx->src_pix.height,
 			 f->fmt.pix_mp.plane_fmt[0].sizeimage);
 	ctx->dst_pix = f->fmt.pix_mp;
+	return 0;
+}
+
+static int mhe_g_parm(struct file *file, void *priv,
+		      struct v4l2_streamparm *parm)
+{
+	struct mso9385_mhe_ctx *ctx = file_to_ctx(file);
+
+	if (!V4L2_TYPE_IS_OUTPUT(parm->type))
+		return -EINVAL;
+
+	parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+	parm->parm.output.timeperframe.numerator = ctx->rc.tpf_num;
+	parm->parm.output.timeperframe.denominator = ctx->rc.tpf_den;
+	return 0;
+}
+
+static int mhe_s_parm(struct file *file, void *priv,
+		      struct v4l2_streamparm *parm)
+{
+	struct mso9385_mhe_ctx *ctx = file_to_ctx(file);
+	struct v4l2_fract *tpf = &parm->parm.output.timeperframe;
+
+	if (!V4L2_TYPE_IS_OUTPUT(parm->type))
+		return -EINVAL;
+
+	if (!tpf->numerator || !tpf->denominator) {
+		tpf->numerator = 1;
+		tpf->denominator = 30;
+	} else {
+		u64 fps = div64_u64(tpf->denominator, tpf->numerator);
+
+		if (fps < 1) {
+			tpf->numerator = 1;
+			tpf->denominator = 1;
+		} else if (fps > 120) {
+			tpf->numerator = 1;
+			tpf->denominator = 120;
+		}
+	}
+
+	ctx->rc.tpf_num = tpf->numerator;
+	ctx->rc.tpf_den = tpf->denominator;
+	parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+	return 0;
+}
+
+static int mhe_subscribe_event(struct v4l2_fh *fh,
+			       const struct v4l2_event_subscription *sub)
+{
+	if (sub->type == V4L2_EVENT_EOS)
+		return v4l2_event_subscribe(fh, sub, 0, NULL);
+	return v4l2_ctrl_subscribe_event(fh, sub);
+}
+
+static int mhe_encoder_cmd(struct file *file, void *priv,
+			   struct v4l2_encoder_cmd *ec)
+{
+	struct mso9385_mhe_ctx *ctx = file_to_ctx(file);
+	int ret;
+
+	ret = v4l2_m2m_ioctl_encoder_cmd(file, priv, ec);
+	if (ret)
+		return ret;
+
+	if (ec->cmd == V4L2_ENC_CMD_STOP && ctx->fh.m2m_ctx->has_stopped) {
+		const struct v4l2_event eos_ev = {
+			.type = V4L2_EVENT_EOS,
+		};
+
+		v4l2_event_queue_fh(&ctx->fh, &eos_ev);
+	}
+
 	return 0;
 }
 
@@ -1327,6 +1492,8 @@ static const struct v4l2_ioctl_ops mhe_ioctl_ops = {
 	.vidioc_s_fmt_vid_cap_mplane	= mhe_s_fmt_cap,
 	.vidioc_g_selection		= mhe_g_selection,
 	.vidioc_s_selection		= mhe_s_selection,
+	.vidioc_g_parm			= mhe_g_parm,
+	.vidioc_s_parm			= mhe_s_parm,
 	.vidioc_reqbufs			= v4l2_m2m_ioctl_reqbufs,
 	.vidioc_querybuf		= v4l2_m2m_ioctl_querybuf,
 	.vidioc_qbuf			= v4l2_m2m_ioctl_qbuf,
@@ -1334,7 +1501,9 @@ static const struct v4l2_ioctl_ops mhe_ioctl_ops = {
 	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
 	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
-	.vidioc_subscribe_event		= v4l2_ctrl_subscribe_event,
+	.vidioc_try_encoder_cmd		= v4l2_m2m_ioctl_try_encoder_cmd,
+	.vidioc_encoder_cmd		= mhe_encoder_cmd,
+	.vidioc_subscribe_event		= mhe_subscribe_event,
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
 };
 
@@ -1354,18 +1523,35 @@ static int mhe_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP:
 		ctx->p_qp = ctrl->val;
 		return 0;
+	case V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP:
+		ctx->rc.min_qp = ctrl->val;
+		return 0;
+	case V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP:
+		ctx->rc.max_qp = ctrl->val;
+		return 0;
 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
 		ctx->gop_size = ctrl->val;
 		return 0;
+	case V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE:
+		ctx->rc.enable = !!ctrl->val;
+		return 0;
+	case V4L2_CID_MPEG_VIDEO_BITRATE_MODE:
+		ctx->rc.mode = ctrl->val;
+		return 0;
 	case V4L2_CID_MPEG_VIDEO_BITRATE:
-		ctx->bitrate = ctrl->val;
+		ctx->rc.bitrate = ctrl->val;
+		return 0;
+	case V4L2_CID_MPEG_VIDEO_BITRATE_PEAK:
+		ctx->rc.bitrate_peak = ctrl->val;
 		return 0;
 	case V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR:
-		ctx->prepend_vps_sps_pps = ctrl->val;
+		ctx->prepend_vps_sps_pps = !!ctrl->val;
 		return 0;
 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
 		ctx->force_keyframe = true;
 		return 0;
+	case V4L2_CID_MPEG_VIDEO_B_FRAMES:
+	case V4L2_CID_MPEG_VIDEO_HEADER_MODE:
 	case V4L2_CID_MPEG_VIDEO_HEVC_PROFILE:
 	case V4L2_CID_MPEG_VIDEO_HEVC_LEVEL:
 		return 0;
@@ -1382,20 +1568,39 @@ static int mhe_init_ctrls(struct mso9385_mhe_ctx *ctx)
 {
 	struct v4l2_ctrl_handler *hdl = &ctx->ctrl_hdl;
 
-	v4l2_ctrl_handler_init(hdl, 8);
+	v4l2_ctrl_handler_init(hdl, 15);
 	v4l2_ctrl_new_std(hdl, &mhe_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, 1, 51, 1, 26);
 	v4l2_ctrl_new_std(hdl, &mhe_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP, 1, 51, 1, 28);
 	v4l2_ctrl_new_std(hdl, &mhe_ctrl_ops,
+			  V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, 1, 51, 1, 10);
+	v4l2_ctrl_new_std(hdl, &mhe_ctrl_ops,
+			  V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, 1, 51, 1, 51);
+	v4l2_ctrl_new_std(hdl, &mhe_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_GOP_SIZE, 1, 300, 1, 30);
 	v4l2_ctrl_new_std(hdl, &mhe_ctrl_ops,
+			  V4L2_CID_MPEG_VIDEO_B_FRAMES, 0, 0, 1, 0);
+	v4l2_ctrl_new_std(hdl, &mhe_ctrl_ops,
+			  V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 0, 1, 1, 1);
+	v4l2_ctrl_new_std_menu(hdl, &mhe_ctrl_ops,
+			       V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+			       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
+			       0, V4L2_MPEG_VIDEO_BITRATE_MODE_CBR);
+	v4l2_ctrl_new_std(hdl, &mhe_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_BITRATE,
-			  64000, 20000000, 1000, 2000000);
+			  64000, 50000000, 1000, 2000000);
+	v4l2_ctrl_new_std(hdl, &mhe_ctrl_ops,
+			  V4L2_CID_MPEG_VIDEO_BITRATE_PEAK,
+			  64000, 60000000, 1000, 3000000);
 	v4l2_ctrl_new_std(hdl, &mhe_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 0, 1, 1, 1);
 	v4l2_ctrl_new_std(hdl, &mhe_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0, 0, 0, 0);
+	v4l2_ctrl_new_std_menu(hdl, &mhe_ctrl_ops,
+			       V4L2_CID_MPEG_VIDEO_HEADER_MODE,
+			       V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
+			       0, V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
 	v4l2_ctrl_new_std_menu(hdl, &mhe_ctrl_ops,
 			       V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
 			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN,
@@ -1403,9 +1608,10 @@ static int mhe_init_ctrls(struct mso9385_mhe_ctx *ctx)
 			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
 	v4l2_ctrl_new_std_menu(hdl, &mhe_ctrl_ops,
 			       V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
-			       V4L2_MPEG_VIDEO_HEVC_LEVEL_4,
+			       V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1,
 			       ~(BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1) |
-				 BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_4)),
+				 BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_4) |
+				 BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1)),
 			       V4L2_MPEG_VIDEO_HEVC_LEVEL_4);
 
 	if (hdl->error)
@@ -1426,17 +1632,26 @@ static int mhe_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 	struct mso9385_mhe_ctx *ctx = vb2_get_drv_priv(vq);
 	const struct v4l2_pix_format_mplane *pix =
 		V4L2_TYPE_IS_OUTPUT(vq->type) ? &ctx->src_pix : &ctx->dst_pix;
+	unsigned int i;
 
 	if (*nbuffers < 1)
 		*nbuffers = 1;
 	if (*nbuffers > 8)
 		*nbuffers = 8;
 
-	if (*nplanes)
-		return sizes[0] < pix->plane_fmt[0].sizeimage ? -EINVAL : 0;
+	if (*nplanes) {
+		if (*nplanes != pix->num_planes)
+			return -EINVAL;
+		for (i = 0; i < pix->num_planes; i++) {
+			if (sizes[i] < pix->plane_fmt[i].sizeimage)
+				return -EINVAL;
+		}
+		return 0;
+	}
 
-	*nplanes = 1;
-	sizes[0] = pix->plane_fmt[0].sizeimage;
+	*nplanes = pix->num_planes;
+	for (i = 0; i < pix->num_planes; i++)
+		sizes[i] = pix->plane_fmt[i].sizeimage;
 	return 0;
 }
 
@@ -1446,18 +1661,36 @@ static int mhe_buf_prepare(struct vb2_buffer *vb)
 	const struct v4l2_pix_format_mplane *pix =
 		V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
 		&ctx->src_pix : &ctx->dst_pix;
+	unsigned int i;
 
-	if (vb2_plane_size(vb, 0) < pix->plane_fmt[0].sizeimage)
-		return -EINVAL;
-
-	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
-		vb2_set_plane_payload(vb, 0, pix->plane_fmt[0].sizeimage);
+	for (i = 0; i < pix->num_planes; i++) {
+		if (vb2_plane_size(vb, i) < pix->plane_fmt[i].sizeimage)
+			return -EINVAL;
+		if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
+			vb2_set_plane_payload(vb, i,
+					      pix->plane_fmt[i].sizeimage);
+		else
+			vb2_set_plane_payload(vb, i, 0);
+	}
 	return 0;
 }
 
 static void mhe_buf_queue(struct vb2_buffer *vb)
 {
 	struct mso9385_mhe_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) &&
+	    v4l2_m2m_dst_buf_is_last(ctx->fh.m2m_ctx)) {
+		const struct v4l2_event eos_ev = {
+			.type = V4L2_EVENT_EOS,
+		};
+
+		vb2_set_plane_payload(vb, 0, 0);
+		v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx,
+					  to_vb2_v4l2_buffer(vb));
+		v4l2_event_queue_fh(&ctx->fh, &eos_ev);
+		return;
+	}
 
 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
 }
@@ -1467,10 +1700,13 @@ static int mhe_start_streaming(struct vb2_queue *vq, unsigned int count)
 	struct mso9385_mhe_ctx *ctx = vb2_get_drv_priv(vq);
 	int ret;
 
+	v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, vq);
+
 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
 		ctx->frame_idx = 0;
 		ctx->poc = 0;
 		ctx->out_seq = 0;
+		mso9385_rc_reset(&ctx->rc);
 	} else {
 		ctx->cap_seq = 0;
 	}
@@ -1496,9 +1732,12 @@ static void mhe_stop_streaming(struct vb2_queue *vq)
 
 	flush_work(&ctx->dev->job_work);
 
+	v4l2_m2m_update_stop_streaming_state(ctx->fh.m2m_ctx, vq);
+
 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
 		while ((vb = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)) != NULL)
 			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+		mhe_free_scratch_pool(ctx);
 	} else {
 		while ((vb = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx)) != NULL)
 			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
@@ -1559,6 +1798,8 @@ static int mhe_open(struct file *file)
 		return -ENOMEM;
 
 	ctx->dev = d;
+	ctx->rc.tpf_num = 1;
+	ctx->rc.tpf_den = 30;
 	mhe_fill_src_fmt(&ctx->src_pix, MHE_DEF_WIDTH, MHE_DEF_HEIGHT);
 	ctx->crop_w = MHE_DEF_WIDTH;
 	ctx->crop_h = MHE_DEF_HEIGHT;

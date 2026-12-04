@@ -25,12 +25,15 @@
 
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/videobuf2-v4l2.h>
 
 #include <soc/mstar/miu.h>
+
+#include "mso9385-rc.h"
 
 #define MFE_NAME		"mso9385-mfe"
 #define MIU0_CPU_OFFSET		0x20000000ULL
@@ -172,9 +175,10 @@ struct mso9385_mfe_ctx {
 	u32 i_qp;
 	u32 p_qp;
 	u32 gop_size;
-	u32 bitrate;
+	u32 h264_level;
 	bool prepend_spspps;
 	bool force_keyframe;
+	struct mso9385_rc rc;
 
 	/* Per-stream state */
 	u32 frame_idx;
@@ -184,6 +188,8 @@ struct mso9385_mfe_ctx {
 	u32 out_seq;
 	int ref_idx;
 	bool bufs_allocated;
+	u32 scratch_w;
+	u32 scratch_h;
 
 	/* Internal hardware scratch buffers in MIU0 CMA */
 	struct mfe_dma_buf ref_y[2];
@@ -192,6 +198,7 @@ struct mso9385_mfe_ctx {
 
 	/* Current job metadata */
 	u32 curr_hdr_len;
+	u32 curr_qp;
 	bool curr_is_idr;
 };
 
@@ -327,13 +334,22 @@ static u32 h264_build_sps_pps(struct mso9385_mfe_ctx *ctx, u8 *dst, u32 dst_max)
 		     (ctx->src_pix.height - ctx->crop_h) / 2 : 0;
 	bool has_crop = (crop_r > 0 || crop_b > 0);
 	u32 sps_len, pps_len, total, pad;
+	u32 fps_num = ctx->rc.tpf_den ? ctx->rc.tpf_den : 30;
+	u32 fps_den = ctx->rc.tpf_num ? ctx->rc.tpf_num : 1;
+	u64 mb_per_sec = div64_u64((u64)mb_w * mb_h * fps_num, fps_den);
+	u8 level_idc = 40;
 	u8 tmp[128];
 
-	/* Build SPS RBSP (Baseline Profile 66, Level 4.0) */
+	if (mb_w * mb_h <= 3600 && mb_per_sec <= 108000)
+		level_idc = 31;
+	else if (mb_per_sec > 245760)
+		level_idc = 42;
+
+	/* Build SPS RBSP (Baseline Profile 66) */
 	bs_init(&bs);
 	bs_write_bits(&bs, 66, 8);	/* profile_idc = Baseline */
 	bs_write_bits(&bs, 0xc0, 8);	/* constraint_set0_flag | constraint_set1_flag */
-	bs_write_bits(&bs, 40, 8);	/* level_idc = 4.0 */
+	bs_write_bits(&bs, level_idc, 8); /* level_idc */
 	bs_write_ue(&bs, 0);		/* seq_parameter_set_id */
 	bs_write_ue(&bs, 2);		/* log2_max_frame_num_minus4 (6-bit frame_num) */
 	bs_write_ue(&bs, 2);		/* pic_order_cnt_type = 2 (no POC in slice hdr) */
@@ -582,6 +598,8 @@ static u32 mfe_get_encoded_len(struct mso9385_mfe_dev *d)
 	return (lo | (hi << 16)) >> 3;
 }
 
+static void mfe_free_scratch_bufs(struct mso9385_mfe_ctx *ctx);
+
 static int mfe_alloc_scratch_bufs(struct mso9385_mfe_ctx *ctx)
 {
 	struct device *dev = ctx->dev->dev;
@@ -593,8 +611,12 @@ static int mfe_alloc_scratch_bufs(struct mso9385_mfe_ctx *ctx)
 	size_t gn_sz = ALIGN(mb_w * 128, 4096);
 	int i;
 
-	if (ctx->bufs_allocated)
-		return 0;
+	if (ctx->bufs_allocated) {
+		if (ctx->scratch_w == ctx->src_pix.width &&
+		    ctx->scratch_h == ctx->src_pix.height)
+			return 0;
+		mfe_free_scratch_bufs(ctx);
+	}
 
 	for (i = 0; i < 2; i++) {
 		ctx->ref_y[i].va = dma_alloc_coherent(dev, y_sz,
@@ -617,6 +639,8 @@ static int mfe_alloc_scratch_bufs(struct mso9385_mfe_ctx *ctx)
 	if (!ctx->gn_buf.va)
 		goto err_free;
 	ctx->gn_buf.size = gn_sz;
+	ctx->scratch_w = ctx->src_pix.width;
+	ctx->scratch_h = ctx->src_pix.height;
 
 	ctx->bufs_allocated = true;
 	return 0;
@@ -662,12 +686,14 @@ static void mfe_free_scratch_bufs(struct mso9385_mfe_ctx *ctx)
 				  ctx->gn_buf.va, ctx->gn_buf.dma);
 		ctx->gn_buf.va = NULL;
 	}
+	ctx->scratch_w = 0;
+	ctx->scratch_h = 0;
 	ctx->bufs_allocated = false;
 }
 
 static int mfe_program_and_fire(struct mso9385_mfe_ctx *ctx,
 				u32 src_y_miu, u32 src_uv_miu,
-				u32 dst_miu, u32 dst_avail)
+				u32 dst_miu, u32 dst_avail, u32 qp)
 {
 	struct mso9385_mfe_dev *d = ctx->dev;
 	u32 width = ctx->src_pix.width;
@@ -675,7 +701,6 @@ static int mfe_program_and_fire(struct mso9385_mfe_ctx *ctx,
 	u32 mb_w = width >> 4;
 	u32 mb_h = height >> 4;
 	bool is_idr = ctx->curr_is_idr;
-	u32 qp = is_idr ? ctx->i_qp : ctx->p_qp;
 	u32 ref_y_miu, ref_uv_miu, rec_y_miu, rec_uv_miu, gn_miu;
 	u16 reg0, reg3, reg20, reg21, reg25, reg2c, reg39, reg3a, miu_cfg;
 	u8 fdc_buf[64];
@@ -778,7 +803,8 @@ static int mfe_program_and_fire(struct mso9385_mfe_ctx *ctx,
 	mfe0_w16(d, MFE_REG_MBR_MBBITS, 0x000f);
 	mfe0_w16(d, MFE_REG_MBR_QSTEP, 0x0000);
 	mfe0_w16(d, MFE_REG_QP_OFFSET, 0x0000);
-	mfe0_w16(d, MFE_REG_QP_MINMAX, (1 & 0x3f) | ((51 & 0x3f) << 6));
+	mfe0_w16(d, MFE_REG_QP_MINMAX,
+		 (ctx->rc.min_qp & 0x3f) | ((ctx->rc.max_qp & 0x3f) << 6));
 	mfe0_w16(d, MFE_REG_QSTEP_MIN, 0x001f);
 	mfe0_w16(d, MFE_REG_QSTEP_MAX, 0x03a0);
 	mfe0_w16(d, MFE_REG_H264_SLICE0, reg39);
@@ -874,9 +900,21 @@ static void mfe_finish_job(struct mso9385_mfe_dev *d,
 				dst_buf->flags |= ctx->curr_is_idr ?
 					V4L2_BUF_FLAG_KEYFRAME :
 					V4L2_BUF_FLAG_PFRAME;
+				mso9385_rc_update(&ctx->rc, ctx->gop_size,
+						  ctx->curr_is_idr, total);
 			}
 		} else {
 			vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
+		}
+		if (src_buf &&
+		    v4l2_m2m_is_last_draining_src_buf(ctx->fh.m2m_ctx, src_buf)) {
+			const struct v4l2_event eos_ev = {
+				.type = V4L2_EVENT_EOS,
+			};
+
+			dst_buf->flags |= V4L2_BUF_FLAG_LAST;
+			v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
+			v4l2_event_queue_fh(&ctx->fh, &eos_ev);
 		}
 		dst_buf->sequence = ctx->cap_seq++;
 		dst_buf->field = V4L2_FIELD_NONE;
@@ -967,13 +1005,20 @@ static void mfe_device_run(void *priv)
 	ret = mfe_dma_to_miu0(d, src_dma, &src_y_miu);
 	if (!ret)
 		ret = mfe_dma_to_miu0(d, dst_dma, &dst_miu);
+	if (ctx->src_pix.num_planes == 2) {
+		dma_addr_t uv_dma = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 1);
+
+		if (!ret)
+			ret = mfe_dma_to_miu0(d, uv_dma, &src_uv_miu);
+	} else {
+		src_uv_miu = src_y_miu + ctx->src_pix.plane_fmt[0].bytesperline *
+					 ctx->src_pix.height;
+	}
 	if (ret || (src_y_miu & 0xff) || (dst_miu & 0x7)) {
 		dev_err(d->dev, "unaligned/out-of-range DMA: src=%#x dst=%#x\n",
 			src_y_miu, dst_miu);
 		goto err_fail;
 	}
-	src_uv_miu = src_y_miu + ctx->src_pix.plane_fmt[0].bytesperline *
-				 ctx->src_pix.height;
 	if (src_uv_miu & 0xff) {
 		dev_err(d->dev, "UV plane not 256-byte aligned: %#x\n",
 			src_uv_miu);
@@ -988,6 +1033,12 @@ static void mfe_device_run(void *priv)
 	ctx->curr_is_idr = is_idr;
 	if (is_idr)
 		ctx->frame_num = 0;
+
+	ctx->curr_qp = mso9385_rc_pick_qp(&ctx->rc,
+					  ctx->src_pix.width,
+					  ctx->src_pix.height,
+					  ctx->gop_size, is_idr,
+					  ctx->i_qp, ctx->p_qp, 108);
 
 	if (is_idr && (ctx->prepend_spspps || ctx->frame_idx == 0) && dst_va) {
 		hdr_len = h264_build_sps_pps(ctx, dst_va, dst_size);
@@ -1006,7 +1057,8 @@ static void mfe_device_run(void *priv)
 	mod_timer(&d->watchdog, jiffies + msecs_to_jiffies(MFE_TIMEOUT_MS));
 
 	ret = mfe_program_and_fire(ctx, src_y_miu, src_uv_miu,
-				   dst_miu + hdr_len, dst_size - hdr_len);
+				   dst_miu + hdr_len, dst_size - hdr_len,
+				   ctx->curr_qp);
 	if (ret) {
 		mfe_finish_job(d, VB2_BUF_STATE_ERROR, 0);
 		return;
@@ -1038,18 +1090,24 @@ static int mfe_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 	struct mso9385_mfe_ctx *ctx = vb2_get_drv_priv(vq);
 	struct v4l2_pix_format_mplane *pix =
 		V4L2_TYPE_IS_OUTPUT(vq->type) ? &ctx->src_pix : &ctx->dst_pix;
+	unsigned int i;
 
 	if (*nbuffers < 2)
 		*nbuffers = 2;
 
 	if (*nplanes) {
-		if (*nplanes != 1 || sizes[0] < pix->plane_fmt[0].sizeimage)
+		if (*nplanes != pix->num_planes)
 			return -EINVAL;
+		for (i = 0; i < pix->num_planes; i++) {
+			if (sizes[i] < pix->plane_fmt[i].sizeimage)
+				return -EINVAL;
+		}
 		return 0;
 	}
 
-	*nplanes = 1;
-	sizes[0] = pix->plane_fmt[0].sizeimage;
+	*nplanes = pix->num_planes;
+	for (i = 0; i < pix->num_planes; i++)
+		sizes[i] = pix->plane_fmt[i].sizeimage;
 	return 0;
 }
 
@@ -1059,14 +1117,17 @@ static int mfe_buf_prepare(struct vb2_buffer *vb)
 	struct v4l2_pix_format_mplane *pix =
 		V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
 		&ctx->src_pix : &ctx->dst_pix;
+	unsigned int i;
 
-	if (vb2_plane_size(vb, 0) < pix->plane_fmt[0].sizeimage)
-		return -EINVAL;
-
-	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
-		vb2_set_plane_payload(vb, 0, pix->plane_fmt[0].sizeimage);
-	else
-		vb2_set_plane_payload(vb, 0, 0);
+	for (i = 0; i < pix->num_planes; i++) {
+		if (vb2_plane_size(vb, i) < pix->plane_fmt[i].sizeimage)
+			return -EINVAL;
+		if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
+			vb2_set_plane_payload(vb, i,
+					      pix->plane_fmt[i].sizeimage);
+		else
+			vb2_set_plane_payload(vb, i, 0);
+	}
 
 	return 0;
 }
@@ -1074,6 +1135,19 @@ static int mfe_buf_prepare(struct vb2_buffer *vb)
 static void mfe_buf_queue(struct vb2_buffer *vb)
 {
 	struct mso9385_mfe_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) &&
+	    v4l2_m2m_dst_buf_is_last(ctx->fh.m2m_ctx)) {
+		const struct v4l2_event eos_ev = {
+			.type = V4L2_EVENT_EOS,
+		};
+
+		vb2_set_plane_payload(vb, 0, 0);
+		v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx,
+					  to_vb2_v4l2_buffer(vb));
+		v4l2_event_queue_fh(&ctx->fh, &eos_ev);
+		return;
+	}
 
 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
 }
@@ -1083,11 +1157,14 @@ static int mfe_start_streaming(struct vb2_queue *vq, unsigned int count)
 	struct mso9385_mfe_ctx *ctx = vb2_get_drv_priv(vq);
 	int ret;
 
+	v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, vq);
+
 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
 		ctx->out_seq = 0;
 		ctx->frame_idx = 0;
 		ctx->frame_num = 0;
 		ctx->ref_idx = 0;
+		mso9385_rc_reset(&ctx->rc);
 		ret = mfe_alloc_scratch_bufs(ctx);
 		if (ret) {
 			struct vb2_v4l2_buffer *vbuf;
@@ -1113,6 +1190,8 @@ static void mfe_stop_streaming(struct vb2_queue *vq)
 		mfe_hw_sw_reset(d);
 		mfe_finish_job(d, VB2_BUF_STATE_ERROR, 0);
 	}
+
+	v4l2_m2m_update_stop_streaming_state(ctx->fh.m2m_ctx, vq);
 
 	for (;;) {
 		if (V4L2_TYPE_IS_OUTPUT(vq->type))
@@ -1180,14 +1259,25 @@ static void mfe_fill_src_pix(struct v4l2_pix_format_mplane *pix)
 			MFE_MIN_WIDTH, MFE_MAX_WIDTH);
 	u32 h = clamp_t(u32, pix->height ? pix->height : MFE_DEF_HEIGHT,
 			MFE_MIN_HEIGHT, MFE_MAX_HEIGHT);
+	bool is_m = (pix->pixelformat == V4L2_PIX_FMT_NV12M);
 
 	pix->width = ALIGN(w, 16);
 	pix->height = ALIGN(h, 16);
-	pix->pixelformat = V4L2_PIX_FMT_NV12;
+	pix->pixelformat = is_m ? V4L2_PIX_FMT_NV12M : V4L2_PIX_FMT_NV12;
 	pix->field = V4L2_FIELD_NONE;
-	pix->num_planes = 1;
-	pix->plane_fmt[0].bytesperline = pix->width;
-	pix->plane_fmt[0].sizeimage = pix->width * pix->height * 3 / 2;
+	if (!pix->colorspace)
+		pix->colorspace = V4L2_COLORSPACE_REC709;
+	if (is_m) {
+		pix->num_planes = 2;
+		pix->plane_fmt[0].bytesperline = pix->width;
+		pix->plane_fmt[0].sizeimage = pix->width * pix->height;
+		pix->plane_fmt[1].bytesperline = pix->width;
+		pix->plane_fmt[1].sizeimage = pix->width * pix->height / 2;
+	} else {
+		pix->num_planes = 1;
+		pix->plane_fmt[0].bytesperline = pix->width;
+		pix->plane_fmt[0].sizeimage = pix->width * pix->height * 3 / 2;
+	}
 }
 
 static void mfe_fill_dst_pix(struct v4l2_pix_format_mplane *pix, u32 w, u32 h)
@@ -1198,10 +1288,12 @@ static void mfe_fill_dst_pix(struct v4l2_pix_format_mplane *pix, u32 w, u32 h)
 	pix->height = h;
 	pix->pixelformat = V4L2_PIX_FMT_H264;
 	pix->field = V4L2_FIELD_NONE;
+	if (!pix->colorspace)
+		pix->colorspace = V4L2_COLORSPACE_REC709;
 	pix->num_planes = 1;
 	pix->plane_fmt[0].bytesperline = 0;
 	sz = clamp_t(u32, pix->plane_fmt[0].sizeimage,
-		     max_t(u32, SZ_512K, w * h), SZ_2M);
+		     max_t(u32, SZ_512K, w * h), SZ_4M);
 	pix->plane_fmt[0].sizeimage = ALIGN(sz, 4096);
 }
 
@@ -1218,10 +1310,16 @@ static int mfe_querycap(struct file *file, void *priv,
 static int mfe_enum_fmt_out(struct file *file, void *priv,
 			    struct v4l2_fmtdesc *f)
 {
-	if (f->index > 0)
+	switch (f->index) {
+	case 0:
+		f->pixelformat = V4L2_PIX_FMT_NV12;
+		return 0;
+	case 1:
+		f->pixelformat = V4L2_PIX_FMT_NV12M;
+		return 0;
+	default:
 		return -EINVAL;
-	f->pixelformat = V4L2_PIX_FMT_NV12;
-	return 0;
+	}
 }
 
 static int mfe_enum_fmt_cap(struct file *file, void *priv,
@@ -1275,6 +1373,10 @@ static int mfe_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	ctx->crop_h = ALIGN_DOWN(req_h, 2);
 	mfe_fill_src_pix(&f->fmt.pix_mp);
 	ctx->src_pix = f->fmt.pix_mp;
+	ctx->dst_pix.colorspace = ctx->src_pix.colorspace;
+	ctx->dst_pix.ycbcr_enc = ctx->src_pix.ycbcr_enc;
+	ctx->dst_pix.quantization = ctx->src_pix.quantization;
+	ctx->dst_pix.xfer_func = ctx->src_pix.xfer_func;
 	mfe_fill_dst_pix(&ctx->dst_pix, ctx->src_pix.width, ctx->src_pix.height);
 	return 0;
 }
@@ -1287,6 +1389,10 @@ static int mfe_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	if (vb2_is_busy(vq))
 		return -EBUSY;
 
+	f->fmt.pix_mp.colorspace = ctx->src_pix.colorspace;
+	f->fmt.pix_mp.ycbcr_enc = ctx->src_pix.ycbcr_enc;
+	f->fmt.pix_mp.quantization = ctx->src_pix.quantization;
+	f->fmt.pix_mp.xfer_func = ctx->src_pix.xfer_func;
 	mfe_fill_dst_pix(&f->fmt.pix_mp, ctx->src_pix.width, ctx->src_pix.height);
 	ctx->dst_pix = f->fmt.pix_mp;
 	return 0;
@@ -1298,6 +1404,7 @@ static int mfe_enum_framesizes(struct file *file, void *priv,
 	if (fsize->index != 0)
 		return -EINVAL;
 	if (fsize->pixel_format != V4L2_PIX_FMT_NV12 &&
+	    fsize->pixel_format != V4L2_PIX_FMT_NV12M &&
 	    fsize->pixel_format != V4L2_PIX_FMT_H264)
 		return -EINVAL;
 
@@ -1308,6 +1415,79 @@ static int mfe_enum_framesizes(struct file *file, void *priv,
 	fsize->stepwise.min_height = MFE_MIN_HEIGHT;
 	fsize->stepwise.max_height = MFE_MAX_HEIGHT;
 	fsize->stepwise.step_height = 16;
+	return 0;
+}
+
+static int mfe_g_parm(struct file *file, void *priv,
+		      struct v4l2_streamparm *parm)
+{
+	struct mso9385_mfe_ctx *ctx = file_to_ctx(file);
+
+	if (!V4L2_TYPE_IS_OUTPUT(parm->type))
+		return -EINVAL;
+
+	parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+	parm->parm.output.timeperframe.numerator = ctx->rc.tpf_num;
+	parm->parm.output.timeperframe.denominator = ctx->rc.tpf_den;
+	return 0;
+}
+
+static int mfe_s_parm(struct file *file, void *priv,
+		      struct v4l2_streamparm *parm)
+{
+	struct mso9385_mfe_ctx *ctx = file_to_ctx(file);
+	struct v4l2_fract *tpf = &parm->parm.output.timeperframe;
+
+	if (!V4L2_TYPE_IS_OUTPUT(parm->type))
+		return -EINVAL;
+
+	if (!tpf->numerator || !tpf->denominator) {
+		tpf->numerator = 1;
+		tpf->denominator = 30;
+	} else {
+		u64 fps = div64_u64(tpf->denominator, tpf->numerator);
+
+		if (fps < 1) {
+			tpf->numerator = 1;
+			tpf->denominator = 1;
+		} else if (fps > 120) {
+			tpf->numerator = 1;
+			tpf->denominator = 120;
+		}
+	}
+
+	ctx->rc.tpf_num = tpf->numerator;
+	ctx->rc.tpf_den = tpf->denominator;
+	parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+	return 0;
+}
+
+static int mfe_subscribe_event(struct v4l2_fh *fh,
+			       const struct v4l2_event_subscription *sub)
+{
+	if (sub->type == V4L2_EVENT_EOS)
+		return v4l2_event_subscribe(fh, sub, 0, NULL);
+	return v4l2_ctrl_subscribe_event(fh, sub);
+}
+
+static int mfe_encoder_cmd(struct file *file, void *priv,
+			   struct v4l2_encoder_cmd *ec)
+{
+	struct mso9385_mfe_ctx *ctx = file_to_ctx(file);
+	int ret;
+
+	ret = v4l2_m2m_ioctl_encoder_cmd(file, priv, ec);
+	if (ret)
+		return ret;
+
+	if (ec->cmd == V4L2_ENC_CMD_STOP && ctx->fh.m2m_ctx->has_stopped) {
+		const struct v4l2_event eos_ev = {
+			.type = V4L2_EVENT_EOS,
+		};
+
+		v4l2_event_queue_fh(&ctx->fh, &eos_ev);
+	}
+
 	return 0;
 }
 
@@ -1373,17 +1553,35 @@ static int mfe_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP:
 		ctx->p_qp = ctrl->val;
 		break;
+	case V4L2_CID_MPEG_VIDEO_H264_MIN_QP:
+		ctx->rc.min_qp = ctrl->val;
+		break;
+	case V4L2_CID_MPEG_VIDEO_H264_MAX_QP:
+		ctx->rc.max_qp = ctrl->val;
+		break;
 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
 		ctx->gop_size = ctrl->val;
 		break;
+	case V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE:
+		ctx->rc.enable = !!ctrl->val;
+		break;
+	case V4L2_CID_MPEG_VIDEO_BITRATE_MODE:
+		ctx->rc.mode = ctrl->val;
+		break;
 	case V4L2_CID_MPEG_VIDEO_BITRATE:
-		ctx->bitrate = ctrl->val;
+		ctx->rc.bitrate = ctrl->val;
+		break;
+	case V4L2_CID_MPEG_VIDEO_BITRATE_PEAK:
+		ctx->rc.bitrate_peak = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR:
 		ctx->prepend_spspps = !!ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
 		ctx->force_keyframe = true;
+		break;
+	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
+		ctx->h264_level = ctrl->val;
 		break;
 	default:
 		break;
@@ -1408,6 +1606,8 @@ static const struct v4l2_ioctl_ops mfe_ioctl_ops = {
 	.vidioc_enum_framesizes = mfe_enum_framesizes,
 	.vidioc_g_selection = mfe_g_selection,
 	.vidioc_s_selection = mfe_s_selection,
+	.vidioc_g_parm = mfe_g_parm,
+	.vidioc_s_parm = mfe_s_parm,
 
 	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
@@ -1418,6 +1618,10 @@ static const struct v4l2_ioctl_ops mfe_ioctl_ops = {
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
+	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
+	.vidioc_encoder_cmd = mfe_encoder_cmd,
+	.vidioc_subscribe_event = mfe_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
 /* --------------------------------------------------------------------------
@@ -1438,22 +1642,45 @@ static int mfe_open(struct file *file)
 	ctx->i_qp = 26;
 	ctx->p_qp = 28;
 	ctx->gop_size = 30;
-	ctx->bitrate = 4000000;
 	ctx->prepend_spspps = true;
+	ctx->rc.enable = true;
+	ctx->rc.mode = V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;
+	ctx->rc.bitrate = 4000000;
+	ctx->rc.bitrate_peak = 6000000;
+	ctx->rc.min_qp = 10;
+	ctx->rc.max_qp = 51;
+	ctx->rc.tpf_num = 1;
+	ctx->rc.tpf_den = 30;
 	ctx->crop_w = MFE_DEF_WIDTH;
 	ctx->crop_h = MFE_DEF_HEIGHT;
 	mfe_fill_src_pix(&ctx->src_pix);
 	mfe_fill_dst_pix(&ctx->dst_pix, ctx->src_pix.width, ctx->src_pix.height);
 
-	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 9);
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 15);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, 1, 51, 1, 26);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, 1, 51, 1, 28);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+			  V4L2_CID_MPEG_VIDEO_H264_MIN_QP, 1, 51, 1, 10);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+			  V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 1, 51, 1, 51);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_GOP_SIZE, 1, 300, 1, 30);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
-			  V4L2_CID_MPEG_VIDEO_BITRATE, 64000, 20000000, 1000, 4000000);
+			  V4L2_CID_MPEG_VIDEO_B_FRAMES, 0, 0, 1, 0);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+			  V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 0, 1, 1, 1);
+	v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+			       V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+			       V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
+			       0, V4L2_MPEG_VIDEO_BITRATE_MODE_CBR);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+			  V4L2_CID_MPEG_VIDEO_BITRATE,
+			  64000, 50000000, 1000, 4000000);
+	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+			  V4L2_CID_MPEG_VIDEO_BITRATE_PEAK,
+			  64000, 60000000, 1000, 6000000);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 0, 1, 1, 1);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
@@ -1468,12 +1695,19 @@ static int mfe_open(struct file *file)
 			       0, V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE);
 	v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mfe_ctrl_ops,
 			       V4L2_CID_MPEG_VIDEO_H264_LEVEL,
-			       V4L2_MPEG_VIDEO_H264_LEVEL_4_0,
-			       0, V4L2_MPEG_VIDEO_H264_LEVEL_4_0);
+			       V4L2_MPEG_VIDEO_H264_LEVEL_4_2,
+			       ~(BIT(V4L2_MPEG_VIDEO_H264_LEVEL_3_1) |
+				 BIT(V4L2_MPEG_VIDEO_H264_LEVEL_4_0) |
+				 BIT(V4L2_MPEG_VIDEO_H264_LEVEL_4_1) |
+				 BIT(V4L2_MPEG_VIDEO_H264_LEVEL_4_2)),
+			       V4L2_MPEG_VIDEO_H264_LEVEL_4_0);
 	if (ctx->ctrl_hdl.error) {
 		ret = ctx->ctrl_hdl.error;
 		goto err_ctrl;
 	}
+	ret = v4l2_ctrl_handler_setup(&ctx->ctrl_hdl);
+	if (ret)
+		goto err_ctrl;
 
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
 	ctx->fh.ctrl_handler = &ctx->ctrl_hdl;
