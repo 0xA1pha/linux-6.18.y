@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * MStar MSO9385 Graphics Engine V4L2 mem2mem driver.
- *
- * The register programming in this driver is intentionally the small, exact
- * RGB565 path recovered from utpa2k.ko.  It does not emulate GE in software.
  */
 
 #include <linux/bitops.h>
@@ -34,6 +31,9 @@
 #define GE_REG_EN                   0x00
 #define GE_REG_CONFIG               0x01
 #define GE_REG_STATUS               0x07
+#define GE_REG_BLEND_COEF           0x11
+#define GE_REG_BLEND_ALPHA          0x12
+#define GE_REG_ALPHA_CONST          0x13
 #define GE_REG_MIU_SELECT           0x1f
 #define GE_REG_SRC_ADDR_LO          0x20
 #define GE_REG_SRC_ADDR_HI          0x21
@@ -51,6 +51,7 @@
 #define GE_REG_CLIP_RIGHT           0x56
 #define GE_REG_CLIP_TOP             0x57
 #define GE_REG_CLIP_BOTTOM          0x58
+#define GE_REG_ROTATE               0x59
 #define GE_REG_X_PHASE              0x5e
 #define GE_REG_Y_PHASE              0x5f
 #define GE_REG_DST_X0               0x68
@@ -65,6 +66,7 @@
 #define GE_REG_COLOR_AR             0x71
 
 #define GE_ENABLE                   BIT(0)
+#define GE_ENABLE_BLEND             BIT(2)
 #define GE_CONFIG_SCALE             BIT(4)
 #define GE_CONFIG_INIT              BIT(15)
 #define GE_CALC_SRC_SIZE            BIT(13)
@@ -75,6 +77,13 @@
 #define GE_STATUS_FIFO_SLOTS        GENMASK(15, 11)
 #define GE_STATUS_FIFO_EMPTY        BIT(15)
 #define GE_FORMAT_RGB565            8
+#define GE_FORMAT_ARGB8888          0x0f
+#define GE_FORMAT_ABGR8888          0x1e
+#define GE_BLEND_COPY               0
+#define GE_BLEND_SRC_ALPHA          2
+#define GE_DST_ALPHA_SOURCE         BIT(8)
+#define GE_ALPHA_OPAQUE             0xff
+#define GE_ROTATE_DEFAULT           BIT(6)
 #define GE_CMD_FILL                 0x30
 #define GE_CMD_BITBLT               BIT(6)
 #define GE_CMD_SCALE                BIT(15)
@@ -94,10 +103,23 @@ struct mso9385_ge_frame {
 	struct v4l2_pix_format pix;
 };
 
+static const struct mso9385_ge_format {
+	u32 fourcc;
+	u8 hw_format;
+	u8 bytes_per_pixel;
+	bool has_alpha;
+} mso9385_ge_formats[] = {
+	{ V4L2_PIX_FMT_RGB565, GE_FORMAT_RGB565, 2, false },
+	{ V4L2_PIX_FMT_ABGR32, GE_FORMAT_ARGB8888, 4, true },
+	{ V4L2_PIX_FMT_XBGR32, GE_FORMAT_ARGB8888, 4, false },
+	{ V4L2_PIX_FMT_RGBA32, GE_FORMAT_ABGR8888, 4, true },
+};
+
 struct mso9385_ge_buffer {
 	struct v4l2_m2m_buffer m2m_buf;
 	u32 bg_color;
-	bool fill;
+	u8 operation;
+	u8 rotation;
 };
 
 struct mso9385_ge_ctx {
@@ -107,6 +129,8 @@ struct mso9385_ge_ctx {
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *operation;
 	struct v4l2_ctrl *bg_color;
+	struct v4l2_ctrl *rotate;
+	struct v4l2_rect crop;
 	struct mso9385_ge_frame src;
 	struct mso9385_ge_frame dst;
 	unsigned int sequence;
@@ -139,6 +163,16 @@ static inline void ge_write(struct mso9385_ge *ge, unsigned int reg, u16 val)
 	writew(val, ge->regs + GE_REG(reg));
 }
 
+static const struct mso9385_ge_format *mso9385_ge_find_format(u32 fourcc)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(mso9385_ge_formats); i++)
+		if (mso9385_ge_formats[i].fourcc == fourcc)
+			return &mso9385_ge_formats[i];
+	return &mso9385_ge_formats[0];
+}
+
 static void mso9385_ge_clock(struct mso9385_ge *ge, bool on)
 {
 	u16 v = readw(ge->clock);
@@ -169,8 +203,8 @@ static void mso9385_ge_reset(struct mso9385_ge *ge)
 	ge_write(ge, GE_REG_CONFIG, GE_ENABLE);
 	ge_write(ge, GE_REG_EN, GE_ENABLE);
 	ge_write(ge, GE_REG_RESET_CFG, 0x0100);
-	ge_write(ge, 0x59, 0x0040);
-	ge_write(ge, 0x11, 0xff00);
+	ge_write(ge, GE_REG_ROTATE, GE_ROTATE_DEFAULT);
+	ge_write(ge, GE_REG_BLEND_COEF, 0xff00);
 	ge_write(ge, 3, 0x000d);
 	ge_write(ge, 0x1e, 0x00c0);
 	ge_write(ge, GE_REG_CONFIG, GE_CONFIG_INIT | GE_ENABLE);
@@ -205,24 +239,54 @@ static void mso9385_ge_program_axis(struct mso9385_ge *ge,
 	ge_write(ge, phase_reg, phase | ((step >> 16) << 15));
 }
 
+/* The destination command uses pre-rotation dimensions and a rotated origin. */
+static void mso9385_ge_dst_window(struct mso9385_ge *ge, unsigned int w,
+				  unsigned int h, unsigned int rotation)
+{
+	u16 x = 0, y = 0;
+
+	if (rotation == 1)
+		x = h - 1;
+	else if (rotation == 2) {
+		x = w - 1;
+		y = h - 1;
+	} else if (rotation == 3) {
+		y = w - 1;
+	}
+	ge_write(ge, GE_REG_DST_X0, x);
+	ge_write(ge, GE_REG_DST_Y0, y);
+	ge_write(ge, GE_REG_DST_X1, x + w - 1);
+	ge_write(ge, GE_REG_DST_Y1, y + h - 1);
+}
+
 static void mso9385_ge_program(struct mso9385_ge *ge,
 			       const struct mso9385_ge_ctx *ctx,
-			       const struct mso9385_ge_buffer *buf, u32 src, u32 dst)
+			       const struct mso9385_ge_buffer *buf, bool fill,
+			       u32 src, u32 dst)
 {
 	const struct v4l2_pix_format *in = &ctx->src.pix;
 	const struct v4l2_pix_format *out = &ctx->dst.pix;
-	bool scale = !buf->fill &&
-		     (in->width != out->width || in->height != out->height);
+	const struct mso9385_ge_format *in_fmt = mso9385_ge_find_format(in->pixelformat);
+	const struct mso9385_ge_format *out_fmt = mso9385_ge_find_format(out->pixelformat);
+	const struct v4l2_rect *crop = &ctx->crop;
+	unsigned int dst_w = out->width, dst_h = out->height;
+	unsigned int rotation = fill ? 0 : buf->rotation;
+	bool blend = !fill && buf->operation == V4L2_MSO9385_GE_ALPHA_BLEND;
+	bool copy_alpha = !fill && out_fmt->has_alpha;
+	bool scale;
 	u16 config = GE_CONFIG_INIT | GE_ENABLE;
 	u16 enable = GE_ENABLE;
 	u16 cmd = GE_CMD_BITBLT;
 
-	if (buf->fill) {
+	if (rotation & 1)
+		swap(dst_w, dst_h);
+	scale = !fill && (crop->width != dst_w || crop->height != dst_h);
+	if (fill) {
 		cmd = GE_CMD_FILL;
 	} else {
 		/* GE_NonOnePixelModeCaps requires one-pixel mode on upscale. */
-		if (!IS_ALIGNED(in->bytesperline | out->bytesperline, 32) ||
-		    in->width < out->width || in->height < out->height) {
+		if (rotation || !IS_ALIGNED(in->bytesperline | out->bytesperline, 32) ||
+		    crop->width < dst_w || crop->height < dst_h) {
 			config |= GE_EXT_PIXEL_MODE;
 			enable |= GE_EXT_PIXEL_MODE | GE_ONE_PIXEL;
 		}
@@ -232,9 +296,17 @@ static void mso9385_ge_program(struct mso9385_ge *ge,
 			cmd |= GE_CMD_SCALE;
 		}
 	}
+	if (blend || copy_alpha) {
+		ge_write(ge, GE_REG_BLEND_COEF, 0xff00 |
+			 (blend ? GE_BLEND_SRC_ALPHA : GE_BLEND_COPY));
+		ge_write(ge, GE_REG_BLEND_ALPHA,
+			 !blend && in_fmt->has_alpha ? GE_DST_ALPHA_SOURCE : 0);
+		ge_write(ge, GE_REG_ALPHA_CONST, GE_ALPHA_OPAQUE);
+		enable |= GE_ENABLE_BLEND;
+	}
 	ge_write(ge, GE_REG_CONFIG, config);
 	ge_write(ge, GE_REG_EN, enable);
-	if (!scale && (enable & GE_ONE_PIXEL) &&
+	if (!rotation && !scale && (enable & GE_ONE_PIXEL) &&
 	    (ge_read(ge, GE_REG_EN) & GE_EXT_PIXEL_MODE))
 		ge_write(ge, GE_REG_EN, enable | GE_CALC_SRC_SIZE);
 
@@ -246,17 +318,15 @@ static void mso9385_ge_program(struct mso9385_ge *ge,
 	ge_write(ge, GE_REG_DST_STRIDE, out->bytesperline);
 	/* MDrv_GE_Set{Src,Dst}Buffer format programming: 0x34 low/high 5 bits. */
 	ge_write(ge, GE_REG_FORMAT,
-		 (GE_FORMAT_RGB565 << 8) | GE_FORMAT_RGB565);
+		 (out_fmt->hw_format << 8) | (fill ? out_fmt : in_fmt)->hw_format);
 	ge_write(ge, GE_REG_CLIP_LEFT, 0);
 	ge_write(ge, GE_REG_CLIP_RIGHT, out->width - 1);
 	ge_write(ge, GE_REG_CLIP_TOP, 0);
 	ge_write(ge, GE_REG_CLIP_BOTTOM, out->height - 1);
-	ge_write(ge, GE_REG_DST_X0, 0);
-	ge_write(ge, GE_REG_DST_Y0, 0);
-	ge_write(ge, GE_REG_DST_X1, out->width - 1);
-	ge_write(ge, GE_REG_DST_Y1, out->height - 1);
+	ge_write(ge, GE_REG_ROTATE, GE_ROTATE_DEFAULT | rotation);
+	mso9385_ge_dst_window(ge, dst_w, dst_h, rotation);
 
-	if (buf->fill) {
+	if (fill) {
 		/* MDrv_GE_FillRect writes opaque ARGB8888 to the color registers. */
 		u32 argb = 0xff000000 | (swab32(buf->bg_color) >> 8);
 
@@ -268,14 +338,14 @@ static void mso9385_ge_program(struct mso9385_ge *ge,
 		ge_write(ge, GE_REG_SRC_ADDR_LO, src);
 		ge_write(ge, GE_REG_SRC_ADDR_HI, src >> 16);
 		ge_write(ge, GE_REG_SRC_STRIDE, in->bytesperline);
-		ge_write(ge, GE_REG_SRC_X, 0);
-		ge_write(ge, GE_REG_SRC_Y, 0);
-		ge_write(ge, GE_REG_SRC_WIDTH, in->width);
-		ge_write(ge, GE_REG_SRC_HEIGHT, in->height);
+		ge_write(ge, GE_REG_SRC_X, crop->left);
+		ge_write(ge, GE_REG_SRC_Y, crop->top);
+		ge_write(ge, GE_REG_SRC_WIDTH, crop->width);
+		ge_write(ge, GE_REG_SRC_HEIGHT, crop->height);
 		mso9385_ge_program_axis(ge, GE_REG_X_RATIO, GE_REG_X_PHASE,
-					in->width, out->width);
+					crop->width, dst_w);
 		mso9385_ge_program_axis(ge, GE_REG_Y_RATIO, GE_REG_Y_PHASE,
-					in->height, out->height);
+					crop->height, dst_h);
 	}
 	mstar_flush_miu_pipe();
 	ge_write(ge, GE_REG_CMD, cmd);
@@ -285,6 +355,25 @@ static struct mso9385_ge_frame *mso9385_ge_frame(struct mso9385_ge_ctx *ctx,
 					 enum v4l2_buf_type type)
 {
 	return V4L2_TYPE_IS_OUTPUT(type) ? &ctx->src : &ctx->dst;
+}
+
+static int mso9385_ge_run(struct mso9385_ge *ge, const struct mso9385_ge_ctx *ctx,
+			  const struct mso9385_ge_buffer *buf, bool fill, u32 src, u32 dst)
+{
+	/* GE reads back the processed tag, which follows the drawing command. */
+	u16 tag = ge_read(ge, GE_REG_TAG) + 1;
+	u16 done;
+	unsigned int i;
+	int ret;
+
+	mso9385_ge_program(ge, ctx, buf, fill, src, dst);
+	for (i = 0; i < 8; i++)
+		ge_write(ge, GE_REG_TAG, tag);
+	ret = readw_poll_timeout(ge->regs + GE_REG(GE_REG_TAG), done,
+				 done == tag, 10, GE_TIMEOUT_US);
+	if (!ret)
+		ret = mso9385_ge_wait_idle(ge);
+	return ret;
 }
 
 static void mso9385_ge_job(struct work_struct *work)
@@ -298,13 +387,12 @@ static void mso9385_ge_job(struct work_struct *work)
 	dma_addr_t src_dma = 0;
 	dma_addr_t dst_dma = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
 	enum vb2_buffer_state state = VB2_BUF_STATE_ERROR;
-	unsigned int i;
-	u16 tag, done;
+	bool fill = buf->operation == V4L2_MSO9385_GE_SOLID_FILL;
 	int ret;
 
 	if (!mso9385_ge_miu0_valid(dst_dma, ctx->dst.pix.sizeimage))
 		goto finish;
-	if (!buf->fill) {
+	if (!fill) {
 		src_dma = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
 		if (!mso9385_ge_miu0_valid(src_dma, ctx->src.pix.sizeimage) ||
 		    (src_dma < dst_dma + ctx->dst.pix.sizeimage &&
@@ -312,15 +400,11 @@ static void mso9385_ge_job(struct work_struct *work)
 			goto finish;
 	}
 
-	/* GE reads back the processed tag, which follows the drawing command. */
-	tag = ge_read(ge, GE_REG_TAG) + 1;
-	mso9385_ge_program(ge, ctx, buf, src_dma, dst_dma);
-	for (i = 0; i < 8; i++)
-		ge_write(ge, GE_REG_TAG, tag);
-	ret = readw_poll_timeout(ge->regs + GE_REG(GE_REG_TAG), done,
-				 done == tag, 10, GE_TIMEOUT_US);
+	ret = 0;
+	if (buf->operation == V4L2_MSO9385_GE_ALPHA_BLEND)
+		ret = mso9385_ge_run(ge, ctx, buf, true, 0, dst_dma);
 	if (!ret)
-		ret = mso9385_ge_wait_idle(ge);
+		ret = mso9385_ge_run(ge, ctx, buf, fill, src_dma, dst_dma);
 	if (ret) {
 		dev_err_ratelimited(ge->dev, "GE operation timed out\n");
 		mso9385_ge_reset(ge);
@@ -441,24 +525,24 @@ static int mso9385_ge_queue_init(void *priv, struct vb2_queue *src,
 	return vb2_queue_init(dst);
 }
 
-static const u32 mso9385_ge_formats[] = { V4L2_PIX_FMT_RGB565 };
-
 static int mso9385_ge_enum_fmt(struct file *file, void *fh,
 				       struct v4l2_fmtdesc *f)
 {
-	if (f->index)
+	if (f->index >= ARRAY_SIZE(mso9385_ge_formats))
 		return -EINVAL;
-	f->pixelformat = mso9385_ge_formats[0];
+	f->pixelformat = mso9385_ge_formats[f->index].fourcc;
 	return 0;
 }
 
 static void mso9385_ge_try_fmt(struct v4l2_pix_format *pix)
 {
-	pix->pixelformat = V4L2_PIX_FMT_RGB565;
+	const struct mso9385_ge_format *fmt = mso9385_ge_find_format(pix->pixelformat);
+
+	pix->pixelformat = fmt->fourcc;
 	pix->width = clamp_t(u32, pix->width, 1, GE_MAX_DIM);
 	pix->height = clamp_t(u32, pix->height, 1, GE_MAX_DIM);
 	pix->field = V4L2_FIELD_NONE;
-	pix->bytesperline = pix->width * 2;
+	pix->bytesperline = pix->width * fmt->bytes_per_pixel;
 	pix->sizeimage = pix->bytesperline * pix->height;
 	pix->colorspace = V4L2_COLORSPACE_SRGB;
 }
@@ -489,6 +573,50 @@ static int mso9385_ge_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	    vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->m2m_ctx)))
 		return -EBUSY;
 	frame->pix = f->fmt.pix;
+	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+		ctx->crop = (struct v4l2_rect){
+			.width = frame->pix.width, .height = frame->pix.height,
+		};
+	}
+	return 0;
+}
+
+static int mso9385_ge_g_selection(struct file *file, void *fh, struct v4l2_selection *s)
+{
+	struct mso9385_ge_ctx *ctx = fh_to_ctx(file);
+
+	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
+		return -EINVAL;
+	switch (s->target) {
+	case V4L2_SEL_TGT_CROP:
+		s->r = ctx->crop;
+		return 0;
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		s->r = (struct v4l2_rect){
+			.width = ctx->src.pix.width, .height = ctx->src.pix.height,
+		};
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int mso9385_ge_s_selection(struct file *file, void *fh, struct v4l2_selection *s)
+{
+	struct mso9385_ge_ctx *ctx = fh_to_ctx(file);
+	const struct v4l2_pix_format *src = &ctx->src.pix;
+	const struct v4l2_rect *r = &s->r;
+
+	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT || s->target != V4L2_SEL_TGT_CROP)
+		return -EINVAL;
+	if (vb2_is_busy(v4l2_m2m_get_src_vq(ctx->m2m_ctx)))
+		return -EBUSY;
+	if (r->left < 0 || r->top < 0 || r->left >= src->width || r->top >= src->height ||
+	    !r->width || !r->height || r->width > src->width - r->left ||
+	    r->height > src->height - r->top)
+		return -ERANGE;
+	ctx->crop = *r;
 	return 0;
 }
 
@@ -497,6 +625,7 @@ static int mso9385_ge_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 	struct mso9385_ge_ctx *ctx = fh_to_ctx(file);
 	struct mso9385_ge_buffer *buf;
 	struct vb2_buffer *vb;
+	unsigned int dst_w = ctx->dst.pix.width, dst_h = ctx->dst.pix.height;
 
 	if (b->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
 		return v4l2_m2m_ioctl_qbuf(file, fh, b);
@@ -512,14 +641,21 @@ static int mso9385_ge_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 	buf = container_of(to_vb2_v4l2_buffer(vb), struct mso9385_ge_buffer,
 			   m2m_buf.vb);
 	mutex_lock(ctx->ctrl_handler.lock);
-	buf->fill = ctx->operation->cur.val == V4L2_MSO9385_GE_SOLID_FILL;
+	buf->operation = ctx->operation->cur.val;
+	buf->rotation = ctx->rotate->cur.val / 90;
 	buf->bg_color = ctx->bg_color->cur.val;
 	mutex_unlock(ctx->ctrl_handler.lock);
-	/* GE_SetBltScaleRatio rejects (source - 1) >= (destination << 5). */
-	if (!buf->fill &&
-	    (ctx->src.pix.width > ctx->dst.pix.width * GE_SCALE_MAX_DOWNSCALE ||
-	     ctx->src.pix.height > ctx->dst.pix.height * GE_SCALE_MAX_DOWNSCALE))
-		return -ERANGE;
+	if (buf->operation != V4L2_MSO9385_GE_SOLID_FILL) {
+		if (buf->operation == V4L2_MSO9385_GE_ALPHA_BLEND &&
+		    !mso9385_ge_find_format(ctx->src.pix.pixelformat)->has_alpha)
+			return -EINVAL;
+		if (buf->rotation & 1)
+			swap(dst_w, dst_h);
+		/* GE_SetBltScaleRatio rejects (source - 1) >= (destination << 5). */
+		if (ctx->crop.width > dst_w * GE_SCALE_MAX_DOWNSCALE ||
+		    ctx->crop.height > dst_h * GE_SCALE_MAX_DOWNSCALE)
+			return -ERANGE;
+	}
 
 	return v4l2_m2m_ioctl_qbuf(file, fh, b);
 }
@@ -545,6 +681,8 @@ static const struct v4l2_ioctl_ops mso9385_ge_ioctl_ops = {
 	.vidioc_try_fmt_vid_out = mso9385_ge_try_fmt_ioctl,
 	.vidioc_s_fmt_vid_cap = mso9385_ge_s_fmt,
 	.vidioc_s_fmt_vid_out = mso9385_ge_s_fmt,
+	.vidioc_g_selection = mso9385_ge_g_selection,
+	.vidioc_s_selection = mso9385_ge_s_selection,
 	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
 	.vidioc_qbuf = mso9385_ge_qbuf,
@@ -558,6 +696,7 @@ static const struct v4l2_ioctl_ops mso9385_ge_ioctl_ops = {
 static const char * const mso9385_ge_menu[] = {
 	[V4L2_MSO9385_GE_COPY_OR_SCALE] = "Copy or Scale",
 	[V4L2_MSO9385_GE_SOLID_FILL] = "Solid Fill",
+	[V4L2_MSO9385_GE_ALPHA_BLEND] = "Alpha Blend",
 	NULL,
 };
 
@@ -565,7 +704,7 @@ static const struct v4l2_ctrl_config mso9385_ge_operation = {
 	.id = V4L2_CID_MSO9385_GE_OPERATION,
 	.name = "GE Operation",
 	.type = V4L2_CTRL_TYPE_MENU,
-	.max = V4L2_MSO9385_GE_SOLID_FILL,
+	.max = V4L2_MSO9385_GE_ALPHA_BLEND,
 	.def = V4L2_MSO9385_GE_COPY_OR_SCALE,
 	.qmenu = mso9385_ge_menu,
 };
@@ -586,11 +725,14 @@ static int mso9385_ge_open(struct file *file)
 	ctx->dst.pix = ctx->src.pix;
 	mso9385_ge_try_fmt(&ctx->src.pix);
 	mso9385_ge_try_fmt(&ctx->dst.pix);
-	v4l2_ctrl_handler_init(&ctx->ctrl_handler, 2);
+	ctx->crop = (struct v4l2_rect){ .width = ctx->src.pix.width, .height = ctx->src.pix.height };
+	v4l2_ctrl_handler_init(&ctx->ctrl_handler, 3);
 	ctx->operation = v4l2_ctrl_new_custom(&ctx->ctrl_handler,
 					      &mso9385_ge_operation, NULL);
 	ctx->bg_color = v4l2_ctrl_new_std(&ctx->ctrl_handler, NULL,
 					  V4L2_CID_BG_COLOR, 0, 0xffffff, 1, 0);
+	ctx->rotate = v4l2_ctrl_new_std(&ctx->ctrl_handler, NULL,
+					V4L2_CID_ROTATE, 0, 270, 90, 0);
 	if (ctx->ctrl_handler.error) {
 		ret = ctx->ctrl_handler.error;
 		goto err_ctrls;
