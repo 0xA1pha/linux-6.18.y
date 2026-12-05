@@ -514,12 +514,16 @@
 				      <0x0 0x1f205c00 0x0 0x200>,
 				      <0x0 0x1f2e7000 0x0 0x200>,
 				      <0x0 0x1f225200 0x0 0xe00>,
-				      <0x0 0x1f2c7800 0x0 0x600>;
+				      <0x0 0x1f2c7800 0x0 0x600>,
+				      <0x0 0x1f2e4000 0x0 0x800>,
+				      <0x0 0x1f201518 0x0 0x38>,
+				      <0x0 0x1f2e2840 0x0 0x8>;
 				reg-names = "gop", "sc", "clkgen", "clkgen2",
 					    "lpll", "chiptop", "dac_div",
 					    "sc_pll", "dac_pll", "hdmitx",
 					    "mvop", "ipmux", "hdmitx-hdr",
-					    "aud-mad", "aud-clk";
+					    "aud-mad", "aud-clk", "gop-cfd",
+					    "gop-cfd-clk", "gop-cfd-fmt";
 				interrupts-extended = <&intc_irq0 GIC_SPI 0x14 IRQ_TYPE_LEVEL_HIGH>;
 				interrupt-names = "vsync";
 				status = "disabled";
