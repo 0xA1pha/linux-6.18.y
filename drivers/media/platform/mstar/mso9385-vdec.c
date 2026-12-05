@@ -20,6 +20,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/time64.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
@@ -218,6 +219,8 @@ MODULE_PARM_DESC(p010_output,
 #define DISP_INFO_COLOUR_PRIM	26
 
 /* HVD/EVD DispQ entry (60 bytes) */
+#define DQ_PTS_H		24	/* u32: high word of PTS in microseconds */
+#define DQ_PTS_L		16	/* u32: low word of PTS in microseconds */
 #define DQ_FLAGS		22	/* u8: scan/field/bit-depth flags */
 #define DQ_LUMA_2BIT		44	/* u32: MIU address of 2-bit luma LSBs */
 #define DQ_CHROMA_2BIT		48	/* u32: MIU address of 2-bit chroma LSBs */
@@ -2061,7 +2064,7 @@ static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 			ent = vbbu + head * 32;
 			*(u32 *)(ent + 72) = es_off;
 			*(u32 *)(ent + 76) = vbbu_len;
-			*(u64 *)(ent + 80) = div_u64(ts_ns, 1000);
+			*(u64 *)(ent + 80) = div_u64(ts_ns, NSEC_PER_USEC);
 			*(u32 *)(ent + 88) = lower_32_bits(ts_ns);
 			*(u32 *)(ent + 92) = upper_32_bits(ts_ns);
 			wmb();
@@ -2256,7 +2259,7 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 	while (budget-- > 0) {
 		u8 *f = shm + SHM_DISPQ_BASE_OFF +
 			ctx->dispq_rd * SHM_DISPQ_ENTRY_SZ;
-		u32 fstatus, luma_miu, chroma_miu, vid, id_l, id_h;
+		u32 fstatus, luma_miu, chroma_miu, vid, pts_l, pts_h;
 		u32 luma2_miu = 0, chroma2_miu = 0;
 		u16 pitch, pitch2 = 0, width, height;
 		u32 disp_w, disp_h;
@@ -2275,8 +2278,8 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 
 		luma_miu = READ_ONCE(*(u32 *)(f + 0));
 		chroma_miu = READ_ONCE(*(u32 *)(f + 4));
-		id_l = READ_ONCE(*(u32 *)(f + 12));
-		id_h = READ_ONCE(*(u32 *)(f + 16));
+		pts_h = READ_ONCE(*(u32 *)(f + DQ_PTS_H));
+		pts_l = READ_ONCE(*(u32 *)(f + DQ_PTS_L));
 		pitch = READ_ONCE(*(u16 *)(f + 30));
 		width = READ_ONCE(*(u16 *)(f + 32));
 		height = READ_ONCE(*(u16 *)(f + 34));
@@ -2465,7 +2468,7 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 		}
 		ctx->dispq_rd = (ctx->dispq_rd + 1) % ctx->dispq_size;
 
-		dst_vbuf->vb2_buf.timestamp = ((u64)id_h << 32) | id_l;
+		dst_vbuf->vb2_buf.timestamp = (((u64)pts_h << 32) | pts_l) * NSEC_PER_USEC;
 		dst_vbuf->sequence = ctx->cap_seq++;
 		dst_vbuf->field = field;
 		vb2_set_plane_payload(&dst_vbuf->vb2_buf, 0,
