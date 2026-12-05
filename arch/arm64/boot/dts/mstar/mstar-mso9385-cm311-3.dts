@@ -32,7 +32,7 @@
 	 * mso9385-socinfo trims MIU0 protect block 0 down to 0x4d000000 to
 	 * expose the lower-1GiB media pool (0x4d000000..0x60000000, 304 MiB):
 	 * - Pool 1 (LX_MEM):   0x20200000 .. 0x4d000000 (718 MiB, protected)
-	 * - VDEC/VENC CMA:     0x55000000 .. 0x5b000000 (72M vdec + 24M venc, reusable)
+	 * - Decode/encode CMA:   0x55000000 .. 0x5b000000 (72M VDEC/NJPD + 24M VENC, reusable)
 	 * - DIP CMA pool:      0x5dc00000 .. 0x60000000 (36 MiB, reusable)
 	 * - Pool 2 (LX_MEM2):  0x60000000 .. 0xa0000000 (1024 MiB, protected)
 	 */
@@ -60,8 +60,8 @@
 		};
 
 		/*
-		 * 72 MiB reusable CMA pool (4 MiB aligned) for VDEC V4L2
-		 * CAPTURE buffers (with struct pages for DMA-BUF export).
+		 * 72 MiB reusable CMA pool for VDEC and NJPD (4 MiB aligned).
+		 * VDEC CAPTURE needs struct pages for DMA-BUF export.
 		 */
 		vdec_dma: dma-pool@55000000 {
 			compatible = "shared-dma-pool";
@@ -95,12 +95,6 @@
 		ge_dma: dma-pool@5c200000 {
 			compatible = "shared-dma-pool";
 			reg = <0x0 0x5c200000 0x0 0x00800000>;
-			no-map;
-		};
-
-		njpd_dma: dma-pool@5ca00000 {
-			compatible = "shared-dma-pool";
-			reg = <0x0 0x5ca00000 0x0 0x00800000>;
 			no-map;
 		};
 
@@ -260,7 +254,8 @@
 };
 
 &njpd {
-	memory-region = <&njpd_dma>;
+	/* The old 0x5ca00000 pool can be overwritten even with NJPD idle. */
+	memory-region = <&vdec_dma>;
 	status = "okay";
 };
 

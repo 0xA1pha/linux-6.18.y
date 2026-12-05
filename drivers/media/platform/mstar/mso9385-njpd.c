@@ -45,6 +45,7 @@
 #define NJPD_G00                    0x000
 #define NJPD_G01                    0x004
 #define NJPD_G02                    0x008
+#define NJPD_RESTART_INTERVAL       0x014
 #define NJPD_PIC_H                  0x018
 #define NJPD_PIC_V                  0x01c
 #define NJPD_VALID_START            0x020
@@ -79,6 +80,10 @@ enum njpd_shared_reg {
 	NJPD_MIU_MASK1,
 	NJPD_NUM_SHARED_REGS,
 };
+
+#define NJPD_G00_COLOR              BIT(3)
+#define NJPD_G00_ENABLE             BIT(4)
+#define NJPD_G00_RESTART            BIT(5)
 
 #define NJPD_EVENT_DONE             BIT(0)
 #define NJPD_EVENT_ERRORS           0x0a3e
@@ -180,7 +185,7 @@ static void njpd_mask_requests(struct njpd_dev *njpd, bool mask)
 	njpd_update_byte(njpd->shared[NJPD_MIU_MASK1], BIT(7), value);
 }
 
-static void njpd_hw_reset(struct njpd_dev *njpd)
+static void njpd_hw_stop(struct njpd_dev *njpd)
 {
 	/* HAL_NJPD_Rst holds the MIU request mask across the MARB reset. */
 	njpd_mask_requests(njpd, true);
@@ -190,9 +195,14 @@ static void njpd_hw_reset(struct njpd_dev *njpd)
 	njpd_update_byte(njpd_reg(njpd, NJPD_MARB_RESET), BIT(0), BIT(0));
 	njpd_update_byte(njpd_reg(njpd, NJPD_MARB_RESET), BIT(1), 0);
 	njpd_update_byte(njpd_reg(njpd, NJPD_MARB_RESET), BIT(1), BIT(1));
+}
+
+static void njpd_hw_reset(struct njpd_dev *njpd)
+{
+	njpd_hw_stop(njpd);
 	njpd_write(njpd, NJPD_G01, njpd_read(njpd, NJPD_G01) & BIT(10));
 	njpd_write(njpd, NJPD_G02, 0x1702);
-	njpd_write(njpd, NJPD_G00, BIT(4));
+	njpd_write(njpd, NJPD_G00, NJPD_G00_ENABLE);
 	njpd_write(njpd, NJPD_EVENT_MASK, 0xf400);
 	njpd_write(njpd, NJPD_SPARE0, 0x02fb);
 	njpd_write(njpd, NJPD_MIU_PACK,
@@ -225,8 +235,12 @@ static void njpd_write_bounds(struct njpd_dev *njpd, u32 dst, size_t size)
 
 static int njpd_program(struct njpd_dev *njpd, u32 src, size_t half,
 			u32 dst, const struct v4l2_pix_format *pix,
-			int h_table_size)
+			const struct njpd_jpeg *jpeg, int h_table_size)
 {
+	const struct v4l2_jpeg_frame_header *frame = &jpeg->header.frame;
+	unsigned int h = frame->component[0].horizontal_sampling_factor;
+	unsigned int v = frame->component[0].vertical_sampling_factor;
+	u16 g00 = NJPD_G00_ENABLE | (h - 1) | ((v - 1) << 2);
 	u16 event;
 	int ret;
 
@@ -242,8 +256,14 @@ static int njpd_program(struct njpd_dev *njpd, u32 src, size_t half,
 	njpd_addr(njpd, NJPD_H_TABLE_LO, njpd->tables_dma + NJPD_H_TABLE_OFF);
 	njpd_addr(njpd, NJPD_Q_TABLE_LO, njpd->tables_dma + NJPD_Q_TABLE_OFF);
 	njpd_write(njpd, NJPD_H_TABLE_SIZE, h_table_size);
-	njpd_write(njpd, NJPD_PIC_H, ALIGN(pix->width, 16) / 8);
-	njpd_write(njpd, NJPD_PIC_V, ALIGN(pix->height, 16) / 8);
+	njpd_write(njpd, NJPD_PIC_H, ALIGN(pix->width, 8 * h) / 8);
+	njpd_write(njpd, NJPD_PIC_V, ALIGN(pix->height, 8 * v) / 8);
+	if (frame->num_components == 3)
+		g00 |= NJPD_G00_COLOR;
+	if (jpeg->header.restart_interval) {
+		njpd_write(njpd, NJPD_RESTART_INTERVAL, jpeg->header.restart_interval);
+		g00 |= NJPD_G00_RESTART;
+	}
 	njpd_write(njpd, NJPD_G01, GENMASK(13, 10));
 	dma_wmb();
 	njpd_mask_requests(njpd, false);
@@ -252,9 +272,9 @@ static int njpd_program(struct njpd_dev *njpd, u32 src, size_t half,
 	njpd_write(njpd, NJPD_VALID_START, NJPD_CMD_MRC0_VALID);
 	udelay(100);
 	njpd_write(njpd, NJPD_VALID_START, NJPD_CMD_MRC1_VALID);
-	/* Keep the MARB and output path clocked during bring-up. */
-	njpd_write(njpd, NJPD_AUTO_CLOCK_GATE, 0);
-	njpd_write(njpd, NJPD_G00, 0x001d);
+	/* MDrv_NJPD_EnablePowerSaving: gate the datapath automatically when idle. */
+	njpd_write(njpd, NJPD_AUTO_CLOCK_GATE, 0xff);
+	njpd_write(njpd, NJPD_G00, g00);
 	njpd_write(njpd, NJPD_VALID_START, NJPD_CMD_DECODE);
 
 	ret = read_poll_timeout(njpd_read, event,
@@ -272,13 +292,15 @@ static int njpd_program(struct njpd_dev *njpd, u32 src, size_t half,
 	}
 	if (ret || (event & (NJPD_EVENT_ERRORS | NJPD_EVENT_WRITE_PROTECT))) {
 		dev_err_ratelimited(njpd->dev, "decode failed: event %#x, wait %d\n", event, ret);
-		njpd_hw_reset(njpd);
+		ret = ret ?: -EIO;
+	} else {
 		mstar_flush_miu_pipe();
-		return ret ?: -EIO;
 	}
-	njpd_write(njpd, NJPD_EVENT_CLEAR, event);
+
+	/* Stop MRC/MWC before the CPU touches CAPTURE or frees either buffer. */
+	njpd_hw_stop(njpd);
 	mstar_flush_miu_pipe();
-	return 0;
+	return ret;
 }
 
 static int njpd_parse_jpeg(u8 *data, size_t len, struct njpd_jpeg *jpeg)
@@ -286,7 +308,7 @@ static int njpd_parse_jpeg(u8 *data, size_t len, struct njpd_jpeg *jpeg)
 	struct v4l2_jpeg_frame_header *frame = &jpeg->header.frame;
 	struct v4l2_jpeg_scan_header *scan = &jpeg->scan;
 	size_t start, end;
-	unsigned int i;
+	unsigned int i, restarts = 0, expected_restarts = 0;
 	int ret;
 
 	jpeg->header.scan = scan;
@@ -298,15 +320,30 @@ static int njpd_parse_jpeg(u8 *data, size_t len, struct njpd_jpeg *jpeg)
 	start = jpeg->header.ecs_offset;
 	if (!jpeg->header.sof.start || jpeg->header.sof.start[-1] != 0xc0 ||
 	    start < 3 || start > len || data[start - 3] ||
-	    data[start - 2] != 63 || data[start - 1] || jpeg->header.restart_interval ||
+	    data[start - 2] != 63 || data[start - 1] ||
 	    (jpeg->header.app14_tf != V4L2_JPEG_APP14_TF_UNKNOWN &&
 	     jpeg->header.app14_tf != V4L2_JPEG_APP14_TF_YCBCR) ||
-	    frame->precision != 8 || frame->num_components != 3 ||
-	    frame->subsampling != V4L2_JPEG_CHROMA_SUBSAMPLING_420 ||
-	    scan->num_components != 3)
+	    frame->precision != 8 ||
+	    (frame->num_components != 1 && frame->num_components != 3) ||
+	    scan->num_components != frame->num_components)
 		return -EINVAL;
 
-	for (i = 0; i < 3; i++) {
+	if (frame->num_components == 1) {
+		/* A one-component scan uses one 8x8 data unit per MCU. */
+		if (!frame->component[0].horizontal_sampling_factor ||
+		    frame->component[0].horizontal_sampling_factor > 4 ||
+		    !frame->component[0].vertical_sampling_factor ||
+		    frame->component[0].vertical_sampling_factor > 4)
+			return -EINVAL;
+		frame->component[0].horizontal_sampling_factor = 1;
+		frame->component[0].vertical_sampling_factor = 1;
+	} else if (frame->subsampling != V4L2_JPEG_CHROMA_SUBSAMPLING_420 &&
+		   frame->subsampling != V4L2_JPEG_CHROMA_SUBSAMPLING_422 &&
+		   frame->subsampling != V4L2_JPEG_CHROMA_SUBSAMPLING_444) {
+		return -EINVAL;
+	}
+
+	for (i = 0; i < frame->num_components; i++) {
 		const struct v4l2_jpeg_scan_component_spec *sc = &scan->component[i];
 
 		if (sc->component_selector != frame->component[i].component_identifier ||
@@ -315,13 +352,23 @@ static int njpd_parse_jpeg(u8 *data, size_t len, struct njpd_jpeg *jpeg)
 		    frame->component[i].quantization_table_selector >= ARRAY_SIZE(jpeg->quant))
 			return -EINVAL;
 	}
-	if (scan->component[1].dc_entropy_coding_table_selector !=
-	    scan->component[2].dc_entropy_coding_table_selector ||
-	    scan->component[1].ac_entropy_coding_table_selector !=
-	    scan->component[2].ac_entropy_coding_table_selector)
+	if (frame->num_components == 3 &&
+	    (scan->component[1].dc_entropy_coding_table_selector !=
+	     scan->component[2].dc_entropy_coding_table_selector ||
+	     scan->component[1].ac_entropy_coding_table_selector !=
+	     scan->component[2].ac_entropy_coding_table_selector))
 		return -EINVAL;
 
-	/* Only byte stuffing and EOI can follow a single scan without DRI. */
+	if (jpeg->header.restart_interval) {
+		unsigned int cols = DIV_ROUND_UP(frame->width,
+						8 * frame->component[0].horizontal_sampling_factor);
+		unsigned int rows = DIV_ROUND_UP(frame->height,
+						8 * frame->component[0].vertical_sampling_factor);
+
+		expected_restarts = (cols * rows - 1) / jpeg->header.restart_interval;
+	}
+
+	/* One scan: stuffed bytes and optional ordered RST markers before EOI. */
 	for (end = start; end + 1 < len; end++) {
 		if (data[end] != 0xff || data[end + 1] == 0xff)
 			continue;
@@ -329,7 +376,12 @@ static int njpd_parse_jpeg(u8 *data, size_t len, struct njpd_jpeg *jpeg)
 			end++;
 			continue;
 		}
-		if (data[end + 1] != 0xd9 || end == start)
+		if (data[end + 1] == 0xd0 + (restarts & 7) && restarts < expected_restarts) {
+			restarts++;
+			end++;
+			continue;
+		}
+		if (data[end + 1] != 0xd9 || end == start || restarts != expected_restarts)
 			return -EINVAL;
 		jpeg->entropy = data + start;
 		jpeg->entropy_len = end + 2 - start;
@@ -392,7 +444,7 @@ static int njpd_pack_tables(u8 *tables, const struct njpd_jpeg *jpeg)
 	int n, height = 0;
 
 	memset(tables, 0, NJPD_TABLE_BYTES);
-	for (component = 0; component < 3; component++) {
+	for (component = 0; component < jpeg->header.frame.num_components; component++) {
 		const struct v4l2_jpeg_scan_component_spec *sc = &jpeg->scan.component[component];
 		unsigned int qi = jpeg->header.frame.component[component].quantization_table_selector;
 		const struct v4l2_jpeg_reference *qt = &jpeg->quant[qi];
@@ -419,6 +471,28 @@ static int njpd_pack_tables(u8 *tables, const struct njpd_jpeg *jpeg)
 		height = max(height, n);
 	}
 	return height;
+}
+
+/* CAPTURE pitch is negotiated before the JPEG's MCU width is known. */
+static void njpd_expand_pitch(struct vb2_buffer *vb, const struct v4l2_pix_format *pix,
+			      const struct v4l2_jpeg_frame_header *frame)
+{
+	unsigned int pitch = ALIGN(pix->width, 8 * frame->component[0].horizontal_sampling_factor) * 2;
+	u8 *data;
+	unsigned int y;
+
+	if (pitch == pix->bytesperline)
+		return;
+
+	/* CAPTURE uses coherent, CPU-mapped MMAP buffers. Move rows backwards. */
+	data = vb2_plane_vaddr(vb, 0);
+	for (y = pix->height; y-- > 0;) {
+		u8 *row = data + y * pix->bytesperline;
+
+		if (y)
+			memmove(row, data + y * pitch, pitch);
+		memset(row + pitch, 0, pix->bytesperline - pitch);
+	}
 }
 
 static void njpd_job(struct work_struct *work)
@@ -453,8 +527,9 @@ static void njpd_job(struct work_struct *work)
 		goto finish;
 	if (njpd_miu0_valid(input_dma, 2 * half)) {
 		memcpy(input, jpeg.entropy, jpeg.entropy_len);
-		ret = njpd_program(njpd, input_dma, half, dst_dma, pix, h_table_size);
+		ret = njpd_program(njpd, input_dma, half, dst_dma, pix, &jpeg, h_table_size);
 		if (!ret) {
+			njpd_expand_pitch(&dst->vb2_buf, pix, &jpeg.header.frame);
 			v4l2_m2m_buf_copy_metadata(src, dst, true);
 			vb2_set_plane_payload(&dst->vb2_buf, 0, pix->sizeimage);
 			src->sequence = dst->sequence = ctx->sequence++;
@@ -581,7 +656,7 @@ static void njpd_try_fmt(struct v4l2_pix_format *pix, bool capture)
 
 	pix->field = V4L2_FIELD_NONE;
 	pix->width = clamp_t(u32, pix->width, 8, NJPD_MAX_WIDTH);
-	/* Leave room for both MRC halves and the tables in the 16 MiB pool. */
+	/* Keep the CAPTURE footprint within the driver's 8 MiB limit. */
 	max_height = round_down(SZ_8M / (ALIGN(pix->width, 16) * 2), 16);
 	pix->height = clamp_t(u32, pix->height, 8, min(max_height, NJPD_MAX_HEIGHT));
 	if (capture) {
