@@ -36,6 +36,7 @@
 #include <soc/mstar/miu.h>
 
 #include "mso9385-rc.h"
+#include "mso9385-vui.h"
 
 #define MHE_NAME		"mso9385-mhe"
 #define MIU0_CPU_OFFSET		0x20000000ULL
@@ -382,6 +383,7 @@ static void hevc_write_ptl(struct hevc_bs *bs, const struct mso9385_mhe_ctx *ctx
 static u32 hevc_build_vps_sps_pps(const struct mso9385_mhe_ctx *ctx,
 				  u8 *dst, u32 dst_max)
 {
+	struct mso9385_vui_color color = mso9385_vui_color(&ctx->src_pix);
 	struct hevc_bs bs;
 	u32 w = ctx->src_pix.width;
 	u32 h = ctx->src_pix.height;
@@ -454,7 +456,17 @@ static u32 hevc_build_vps_sps_pps(const struct mso9385_mhe_ctx *ctx,
 	bs_write_bits(&bs, 0, 1);		/* long_term_ref_pics_present_flag */
 	bs_write_bits(&bs, 0, 1);		/* sps_temporal_mvp_enabled_flag */
 	bs_write_bits(&bs, 1, 1);		/* strong_intra_smoothing_enabled_flag */
-	bs_write_bits(&bs, 0, 1);		/* vui_parameters_present_flag */
+	bs_write_bits(&bs, 1, 1);		/* vui_parameters_present_flag */
+	bs_write_bits(&bs, 0, 2);		/* aspect ratio and overscan absent */
+	bs_write_bits(&bs, 1, 1);		/* video_signal_type_present_flag */
+	bs_write_bits(&bs, 5, 3);		/* video_format unspecified */
+	bs_write_bits(&bs, color.full_range, 1);
+	bs_write_bits(&bs, 1, 1);		/* colour_description_present_flag */
+	bs_write_bits(&bs, color.primaries, 8);
+	bs_write_bits(&bs, color.transfer, 8);
+	bs_write_bits(&bs, color.matrix, 8);
+	/* Chroma location, field flags, display window, timing, restrictions. */
+	bs_write_bits(&bs, 0, 7);
 	bs_write_bits(&bs, 0, 1);		/* sps_extension_flag */
 	bs_rbsp_trailing_bits(&bs);
 	pos += hevc_emit_nal(dst + pos, dst_max - pos, 33,

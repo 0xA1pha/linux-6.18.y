@@ -3,13 +3,14 @@
  * MStar MSO9385 (C2P) MFE Hardware H.264 (AVC) V4L2 M2M Video Encoder Driver
  *
  * Pure register-driven hardware encoder (zero firmware) supporting NV12 ->
- * H.264 Annex-B Baseline Profile up to 1920x1088 via MFE Bank 0 (0x1f222000)
- * and Bank 1 (0x1f222200).
+ * H.264 Annex-B Baseline and Main profiles up to 1920x1088 via MFE Bank 0
+ * (0x1f222000) and Bank 1 (0x1f222200).
  */
 
 #include <linux/bits.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-direct.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -34,6 +35,7 @@
 #include <soc/mstar/miu.h>
 
 #include "mso9385-rc.h"
+#include "mso9385-vui.h"
 
 #define MFE_NAME		"mso9385-mfe"
 #define MIU0_CPU_OFFSET		0x20000000ULL
@@ -52,6 +54,7 @@
 #define MFE_REG_PIC_WIDTH	0x01
 #define MFE_REG_PIC_HEIGHT	0x02
 #define MFE_REG_MODE		0x03
+#define MFE_MODE_CABAC		BIT(13)
 #define MFE_REG_ER_BS		0x04
 #define MFE_REG_CONF5		0x05
 #define MFE_REG_CUR_Y_L		0x06
@@ -127,6 +130,10 @@
 
 /* MFE Bank 1 register indices (offset = idx * 4 from 0x1f222200) */
 #define MFE_B1_REG_0B		0x0b
+#define MFE_B1_REG_CABAC_BINS_L	0x30
+#define MFE_B1_REG_CABAC_BINS_H	0x31
+#define MFE_B1_REG_CABAC_BITS_L	0x32
+#define MFE_B1_REG_CABAC_BITS_H	0x33
 #define MFE_B1_REG_36		0x36
 #define MFE_B1_REG_YUYV_CFG	0x52
 #define MFE_B1_REG_NV12_CFG	0x56
@@ -174,6 +181,13 @@ struct mso9385_mfe_ctx {
 	/* Encoder controls */
 	u32 i_qp;
 	u32 p_qp;
+	struct v4l2_ctrl *profile_ctrls[2];
+	struct v4l2_ctrl *loop_filter_ctrls[3];
+	bool main_profile;
+	bool cabac;
+	u8 loop_filter_mode;
+	s8 loop_filter_alpha;
+	s8 loop_filter_beta;
 	u32 gop_size;
 	u32 h264_level;
 	bool prepend_spspps;
@@ -325,6 +339,7 @@ static u32 h264_wrap_nalu(u8 *dst, u32 dst_max, u8 nal_hdr,
 
 static u32 h264_build_sps_pps(struct mso9385_mfe_ctx *ctx, u8 *dst, u32 dst_max)
 {
+	struct mso9385_vui_color color = mso9385_vui_color(&ctx->src_pix);
 	struct h264_bs bs;
 	u32 mb_w = ctx->src_pix.width >> 4;
 	u32 mb_h = ctx->src_pix.height >> 4;
@@ -345,10 +360,10 @@ static u32 h264_build_sps_pps(struct mso9385_mfe_ctx *ctx, u8 *dst, u32 dst_max)
 	else if (mb_per_sec > 245760)
 		level_idc = 42;
 
-	/* Build SPS RBSP (Baseline Profile 66) */
+	/* Main permits CABAC; the Baseline stream also conforms to Main. */
 	bs_init(&bs);
-	bs_write_bits(&bs, 66, 8);	/* profile_idc = Baseline */
-	bs_write_bits(&bs, 0xc0, 8);	/* constraint_set0_flag | constraint_set1_flag */
+	bs_write_bits(&bs, ctx->main_profile ? 77 : 66, 8);
+	bs_write_bits(&bs, ctx->main_profile ? 0x40 : 0xc0, 8);
 	bs_write_bits(&bs, level_idc, 8); /* level_idc */
 	bs_write_ue(&bs, 0);		/* seq_parameter_set_id */
 	bs_write_ue(&bs, 2);		/* log2_max_frame_num_minus4 (6-bit frame_num) */
@@ -366,15 +381,25 @@ static u32 h264_build_sps_pps(struct mso9385_mfe_ctx *ctx, u8 *dst, u32 dst_max)
 		bs_write_ue(&bs, 0);
 		bs_write_ue(&bs, crop_b);
 	}
-	bs_write_bits(&bs, 0, 1);	/* vui_parameters_present_flag = 0 */
+	bs_write_bits(&bs, 1, 1);	/* vui_parameters_present_flag */
+	bs_write_bits(&bs, 0, 2);	/* aspect ratio and overscan absent */
+	bs_write_bits(&bs, 1, 1);	/* video_signal_type_present_flag */
+	bs_write_bits(&bs, 5, 3);	/* video_format unspecified */
+	bs_write_bits(&bs, color.full_range, 1);
+	bs_write_bits(&bs, 1, 1);	/* colour_description_present_flag */
+	bs_write_bits(&bs, color.primaries, 8);
+	bs_write_bits(&bs, color.transfer, 8);
+	bs_write_bits(&bs, color.matrix, 8);
+	/* Chroma location, timing, HRD, pic struct and restrictions absent. */
+	bs_write_bits(&bs, 0, 6);
 	bs_rbsp_trailing(&bs);
 	sps_len = h264_wrap_nalu(tmp, sizeof(tmp), 0x67, bs.buf, bs.bitpos >> 3);
 
-	/* Build PPS RBSP (CAVLC, deblocking filter control present) */
+	/* Build PPS RBSP with deblocking filter control present. */
 	bs_init(&bs);
 	bs_write_ue(&bs, 0);		/* pic_parameter_set_id */
 	bs_write_ue(&bs, 0);		/* seq_parameter_set_id */
-	bs_write_bits(&bs, 0, 1);	/* entropy_coding_mode_flag = 0 (CAVLC) */
+	bs_write_bits(&bs, ctx->cabac, 1);	/* entropy_coding_mode_flag */
 	bs_write_bits(&bs, 0, 1);	/* bottom_field_pic_order_in_frame_present */
 	bs_write_ue(&bs, 0);		/* num_slice_groups_minus1 */
 	bs_write_ue(&bs, 0);		/* num_ref_idx_l0_default_active_minus1 */
@@ -409,8 +434,8 @@ static u32 h264_build_sps_pps(struct mso9385_mfe_ctx *ctx, u8 *dst, u32 dst_max)
 /*
  * Build Annex-B slice header (00 00 00 01 <nal_hdr> <slice_header_bits>)
  * with exact bit count for MFE's FDC bitstream packer.
- * Note: For CAVLC, slice header is NOT byte-aligned — hardware appends the
- * first macroblock immediately after the last header bit.
+ * For CAVLC the hardware starts the first macroblock at the next bit.
+ * CABAC starts at a byte boundary after cabac_alignment_one_bit padding.
  */
 static u32 h264_build_slice_header_fdc(struct mso9385_mfe_ctx *ctx,
 				       bool is_idr, u32 qp,
@@ -438,10 +463,17 @@ static u32 h264_build_slice_header_fdc(struct mso9385_mfe_ctx *ctx,
 	} else {
 		bs_write_bits(&bs, 0, 1);	/* adaptive_ref_pic_marking_mode_flag */
 	}
+	if (ctx->cabac && !is_idr)
+		bs_write_ue(&bs, 0);		/* cabac_init_idc */
 	bs_write_se(&bs, (s32)qp - 26);		/* slice_qp_delta */
-	bs_write_ue(&bs, 0);			/* disable_deblocking_filter_idc = 0 */
-	bs_write_se(&bs, 0);			/* slice_alpha_c0_offset_div2 */
-	bs_write_se(&bs, 0);			/* slice_beta_offset_div2 */
+	bs_write_ue(&bs, ctx->loop_filter_mode);	/* disable_deblocking_filter_idc */
+	if (ctx->loop_filter_mode != V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_DISABLED) {
+		bs_write_se(&bs, ctx->loop_filter_alpha);
+		bs_write_se(&bs, ctx->loop_filter_beta);
+	}
+	if (ctx->cabac)
+		while (bs.bitpos & 7)
+			bs_write_bits(&bs, 1, 1);
 
 	/* Prepend 00 00 00 01 + NAL header (0x65 IDR / 0x41 non-IDR ref) */
 	out_bytes[pos++] = 0x00;
@@ -598,6 +630,49 @@ static u32 mfe_get_encoded_len(struct mso9385_mfe_dev *d)
 	return (lo | (hi << 16)) >> 3;
 }
 
+static u32 mfe_cabac_stuffing(struct mso9385_mfe_ctx *ctx)
+{
+	void __iomem *base = ctx->dev->mfe1_base;
+	u32 mbs = (ctx->src_pix.width >> 4) * (ctx->src_pix.height >> 4);
+	u32 bins, bits, min_bytes, bytes;
+
+	/* utpa2k.ko MfeDrvCabacStuffingReport, 8-bit 4:2:0 (3072 bits/MB). */
+	bins = readw(base + MFE_B1_REG_CABAC_BINS_L * 4);
+	bins |= (u32)readw(base + MFE_B1_REG_CABAC_BINS_H * 4) << 16;
+	bits = readw(base + MFE_B1_REG_CABAC_BITS_L * 4);
+	bits |= (u32)readw(base + MFE_B1_REG_CABAC_BITS_H * 4) << 16;
+	if ((u64)96 * bins <= 3 * 3072 * mbs)
+		return 0;
+
+	min_bytes = DIV_ROUND_UP_ULL((u64)96 * bins - 3 * 3072 * mbs, 1024);
+	bytes = DIV_ROUND_UP_ULL(bits, 8);
+	return bytes < min_bytes ? DIV_ROUND_UP(min_bytes - bytes, 3) * 3 : 0;
+}
+
+static int mfe_append_cabac_stuffing(struct vb2_buffer *vb, u32 end, u32 len)
+{
+	struct dma_buf *dbuf = vb->planes[0].dbuf;
+	u8 *dst = vb2_plane_vaddr(vb, 0);
+	int ret;
+
+	if (!dst)
+		return -EFAULT;
+	if (dbuf) {
+		ret = dma_buf_begin_cpu_access(dbuf, DMA_BIDIRECTIONAL);
+		if (ret)
+			return ret;
+	}
+
+	/* Each cabac_zero_word is two zeros escaped as 00 00 03 in EBSP. */
+	for (dst += end; len; dst += 3, len -= 3) {
+		dst[0] = 0;
+		dst[1] = 0;
+		dst[2] = 3;
+	}
+
+	return dbuf ? dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL) : 0;
+}
+
 static void mfe_free_scratch_bufs(struct mso9385_mfe_ctx *ctx);
 
 static int mfe_alloc_scratch_bufs(struct mso9385_mfe_ctx *ctx)
@@ -726,6 +801,8 @@ static int mfe_program_and_fire(struct mso9385_mfe_ctx *ctx,
 	reg3 = 0x0003 |				/* er_bs_mode = disabled */
 	       BIT(6) |				/* tbc_mode = 1 */
 	       BIT(9);				/* non-tile YUV loader input */
+	if (ctx->cabac)
+		reg3 |= MFE_MODE_CABAC;
 
 	/* reg 0x20: disable 8x4/4x8/4x4 (0x7), inter 16x16 en (BIT(7)), 1 ref */
 	reg20 = 0x0187;
@@ -742,9 +819,13 @@ static int mfe_program_and_fire(struct mso9385_mfe_ctx *ctx,
 	/* reg 0x39: H.264 slice0 (nal_ref_idc[3:2]=3/2, is_idr[4]=1/0) */
 	reg39 = is_idr ? ((3 << 2) | BIT(4)) : (2 << 2);
 
-	/* reg 0x3a: idr_pic_id[2:0], log2_max_frame_num_m4=2[4:3], frame_num[8:5] */
+	/* 0x3a: IDR ID [2:0], deblock IDC [4:3], alpha [8:5], beta [12:9]. */
 	reg3a = (is_idr ? (ctx->idr_pic_id & 1) : 0) |
-		(2 << 3) | ((ctx->frame_num & 0xf) << 5) | BIT(13);
+		(ctx->loop_filter_mode << 3) | BIT(13);
+	if (ctx->loop_filter_mode != V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_DISABLED) {
+		reg3a |= ((ctx->loop_filter_alpha * 2) & 0xf) << 5;
+		reg3a |= ((ctx->loop_filter_beta * 2) & 0xf) << 9;
+	}
 
 	/* On frame 0, pulse reg 0x03 tbc_mode (BIT(6)) 0 -> 1 */
 	if (ctx->frame_idx == 0) {
@@ -889,11 +970,15 @@ static void mfe_finish_job(struct mso9385_mfe_dev *d,
 		if (state == VB2_BUF_STATE_DONE) {
 			u32 total = ctx->curr_hdr_len + hw_bytes;
 			u32 max_sz = vb2_plane_size(&dst_buf->vb2_buf, 0);
+			u32 stuffing = ctx->cabac ? mfe_cabac_stuffing(ctx) : 0;
 
-			if (!hw_bytes || total > max_sz) {
+			if (!hw_bytes || total > max_sz || stuffing > max_sz - total ||
+			    (stuffing && mfe_append_cabac_stuffing(&dst_buf->vb2_buf,
+								 total, stuffing))) {
 				state = VB2_BUF_STATE_ERROR;
 				vb2_set_plane_payload(&dst_buf->vb2_buf, 0, 0);
 			} else {
+				total += stuffing;
 				vb2_set_plane_payload(&dst_buf->vb2_buf, 0, total);
 				dst_buf->flags &= ~(V4L2_BUF_FLAG_KEYFRAME |
 						    V4L2_BUF_FLAG_PFRAME);
@@ -1040,7 +1125,9 @@ static void mfe_device_run(void *priv)
 					  ctx->gop_size, is_idr,
 					  ctx->i_qp, ctx->p_qp, 108);
 
-	if (is_idr && (ctx->prepend_spspps || ctx->frame_idx == 0) && dst_va) {
+	if (is_idr && (ctx->prepend_spspps || ctx->frame_idx == 0)) {
+		if (!dst_va)
+			goto err_fail;
 		hdr_len = h264_build_sps_pps(ctx, dst_va, dst_size);
 		wmb();
 		mstar_flush_miu_pipe();
@@ -1152,6 +1239,16 @@ static void mfe_buf_queue(struct vb2_buffer *vb)
 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
 }
 
+static void mfe_grab_h264_controls(struct mso9385_mfe_ctx *ctx, bool grab)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ctx->profile_ctrls); i++)
+		v4l2_ctrl_grab(ctx->profile_ctrls[i], grab);
+	for (i = 0; i < ARRAY_SIZE(ctx->loop_filter_ctrls); i++)
+		v4l2_ctrl_grab(ctx->loop_filter_ctrls[i], grab);
+}
+
 static int mfe_start_streaming(struct vb2_queue *vq, unsigned int count)
 {
 	struct mso9385_mfe_ctx *ctx = vb2_get_drv_priv(vq);
@@ -1173,6 +1270,7 @@ static int mfe_start_streaming(struct vb2_queue *vq, unsigned int count)
 				v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_QUEUED);
 			return ret;
 		}
+		mfe_grab_h264_controls(ctx, true);
 	} else {
 		ctx->cap_seq = 0;
 	}
@@ -1203,8 +1301,10 @@ static void mfe_stop_streaming(struct vb2_queue *vq)
 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
 	}
 
-	if (V4L2_TYPE_IS_OUTPUT(vq->type))
+	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
+		mfe_grab_h264_controls(ctx, false);
 		mfe_free_scratch_bufs(ctx);
+	}
 }
 
 static const struct vb2_ops mfe_vb2_ops = {
@@ -1541,6 +1641,25 @@ static int mfe_s_selection(struct file *file, void *priv,
 	return 0;
 }
 
+static int mfe_try_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct v4l2_ctrl *entropy;
+	bool main;
+
+	if (ctrl->id != V4L2_CID_MPEG_VIDEO_H264_PROFILE)
+		return 0;
+
+	entropy = ctrl->cluster[1];
+	main = ctrl->val == V4L2_MPEG_VIDEO_H264_PROFILE_MAIN;
+	/* Match the vendor default when switching profiles on their own. */
+	if (!entropy->is_new && ctrl->val != ctrl->cur.val)
+		entropy->val = main ? V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC :
+				     V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC;
+	if (!main && entropy->val == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC)
+		return -EINVAL;
+	return 0;
+}
+
 static int mfe_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct mso9385_mfe_ctx *ctx =
@@ -1580,6 +1699,19 @@ static int mfe_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
 		ctx->force_keyframe = true;
 		break;
+	case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
+		ctx->main_profile = ctrl->val == V4L2_MPEG_VIDEO_H264_PROFILE_MAIN;
+		ctx->cabac = ctrl->cluster[1]->val == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC;
+		break;
+	case V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE:
+		ctx->loop_filter_mode = ctrl->val;
+		break;
+	case V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_ALPHA:
+		ctx->loop_filter_alpha = ctrl->val;
+		break;
+	case V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_BETA:
+		ctx->loop_filter_beta = ctrl->val;
+		break;
 	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
 		ctx->h264_level = ctrl->val;
 		break;
@@ -1590,6 +1722,7 @@ static int mfe_s_ctrl(struct v4l2_ctrl *ctrl)
 }
 
 static const struct v4l2_ctrl_ops mfe_ctrl_ops = {
+	.try_ctrl = mfe_try_ctrl,
 	.s_ctrl = mfe_s_ctrl,
 };
 
@@ -1656,7 +1789,7 @@ static int mfe_open(struct file *file)
 	mfe_fill_src_pix(&ctx->src_pix);
 	mfe_fill_dst_pix(&ctx->dst_pix, ctx->src_pix.width, ctx->src_pix.height);
 
-	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 15);
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 19);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, 1, 51, 1, 26);
 	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
@@ -1689,10 +1822,23 @@ static int mfe_open(struct file *file)
 			       V4L2_CID_MPEG_VIDEO_HEADER_MODE,
 			       V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
 			       0, V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
-	v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mfe_ctrl_ops,
-			       V4L2_CID_MPEG_VIDEO_H264_PROFILE,
-			       V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE,
-			       0, V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE);
+	ctx->profile_ctrls[0] = v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+		V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_MPEG_VIDEO_H264_PROFILE_MAIN,
+		BIT(V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE),
+		V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE);
+	ctx->profile_ctrls[1] = v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+		V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
+		V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC, 0,
+		V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CAVLC);
+	ctx->loop_filter_ctrls[0] = v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+		V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE,
+		V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_DISABLED_AT_SLICE_BOUNDARY,
+		0, V4L2_MPEG_VIDEO_H264_LOOP_FILTER_MODE_ENABLED);
+	/* The hardware takes doubled offsets in signed four-bit fields. */
+	ctx->loop_filter_ctrls[1] = v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+		V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_ALPHA, -4, 3, 1, 0);
+	ctx->loop_filter_ctrls[2] = v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+		V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_BETA, -4, 3, 1, 0);
 	v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mfe_ctrl_ops,
 			       V4L2_CID_MPEG_VIDEO_H264_LEVEL,
 			       V4L2_MPEG_VIDEO_H264_LEVEL_4_2,
@@ -1705,6 +1851,7 @@ static int mfe_open(struct file *file)
 		ret = ctx->ctrl_hdl.error;
 		goto err_ctrl;
 	}
+	v4l2_ctrl_cluster(ARRAY_SIZE(ctx->profile_ctrls), ctx->profile_ctrls);
 	ret = v4l2_ctrl_handler_setup(&ctx->ctrl_hdl);
 	if (ret)
 		goto err_ctrl;
@@ -1830,7 +1977,8 @@ static int mso9385_mfe_probe(struct platform_device *pdev)
 	mfe_hw_power(d, true);
 	mfe_hw_sw_reset(d);
 
-	ret = devm_request_irq(dev, d->irq, mfe_irq_handler, 0, MFE_NAME, d);
+	ret = devm_request_threaded_irq(dev, d->irq, NULL, mfe_irq_handler,
+					IRQF_ONESHOT, MFE_NAME, d);
 	if (ret)
 		goto err_pwr;
 
@@ -1906,3 +2054,4 @@ module_platform_driver(mso9385_mfe_driver);
 MODULE_AUTHOR("CM311-3 Linux 6.18 Port");
 MODULE_DESCRIPTION("MStar MSO9385 MFE H.264 V4L2 M2M Video Encoder Driver");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("DMA_BUF");
