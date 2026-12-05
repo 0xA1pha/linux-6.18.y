@@ -50,10 +50,13 @@ MODULE_PARM_DESC(p010_output,
 #define VDEC_FW_OFF		0x000000
 #define VDEC_FW_MAX_SIZE	0x100000	/* 1 MiB */
 #define VDEC_SHM_OFF		0x100000
-#define VDEC_SHM_SIZE		0x100000	/* 1 MiB */
-#define VDEC_ES_OFF		0x200000
-#define VDEC_ES_SIZE		0x600000	/* 6 MiB ES ring */
-#define VDEC_FB_OFF		0x800000	/* Remaining pool -> DPB */
+#define VDEC_MAX_TASKS		2
+#define VDEC_TASK_STRIDE		0x100000
+#define VDEC_SHM_SIZE		(VDEC_MAX_TASKS * VDEC_TASK_STRIDE)
+#define VDEC_ES_OFF		0x300000
+#define VDEC_ES_SIZE		0x300000	/* 3 MiB per task */
+#define VDEC_FB_OFF		0x900000	/* Remaining pool -> DPB */
+#define VDEC_BBU_STRIDE		0xc0
 #define VDEC_MIN_POOL_SIZE	0x01000000	/* 16 MiB minimum */
 
 /* VPU-R2 register offsets relative to vpu base (0x1f200600) */
@@ -404,7 +407,7 @@ struct mso9385_vdec_dev {
 	size_t fw_size;
 
 	struct workqueue_struct *wq;
-	struct mso9385_vdec_ctx *active_ctx;
+	struct mso9385_vdec_ctx *tasks[VDEC_MAX_TASKS];
 	bool evd_avs2_primed;
 };
 
@@ -435,6 +438,9 @@ struct mso9385_vdec_ctx {
 	bool cap_streaming;
 
 	u32 vbbu_off;
+	u8 task;
+	u32 fb_miu;
+	u32 fb_size;
 	u16 dispq_size;
 	u16 dispq_rd;
 	u32 es_wptr;
@@ -449,6 +455,17 @@ struct mso9385_vdec_ctx {
 
 	struct delayed_work worker;
 };
+
+static u32 vdec_shm_off(unsigned int task)
+{
+	return VDEC_SHM_OFF + task * VDEC_TASK_STRIDE;
+}
+
+static bool vdec_dual_capable(const struct mso9385_vdec_fmt *fmt)
+{
+	return fmt->fourcc == V4L2_PIX_FMT_H264 ||
+	       fmt->fourcc == V4L2_PIX_FMT_HEVC;
+}
 
 static inline struct mso9385_vdec_ctx *file_to_ctx(struct file *file)
 {
@@ -692,7 +709,7 @@ static int vdec_send_cmd_dram(struct mso9385_vdec_dev *d, u32 cmd, u32 arg,
 			      int task_id)
 {
 	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
-	u8 *shm = d->pool_va + VDEC_SHM_OFF;
+	u8 *shm = d->pool_va + vdec_shm_off(task_id);
 	u32 *desc = (u32 *)(shm + SHM_DRAMQ_DESC_OFF);
 	bool is_disp = vdec_is_dispq_cmd(cmd);
 	u32 q_off = READ_ONCE(desc[is_disp ? 0 : 8]);
@@ -885,41 +902,66 @@ static int vdec_load_firmware_cache(struct mso9385_vdec_dev *d)
 	return 0;
 }
 
+static void vdec_setup_bbu(struct mso9385_vdec_ctx *ctx)
+{
+	struct mso9385_vdec_dev *d = ctx->dev;
+	void __iomem *base = ctx->out_fmt->is_evd ? d->evd_base : d->hvd_base;
+	u32 es_miu = d->es_miu + ctx->task * VDEC_ES_SIZE;
+
+	/* HAL_HVD_EX_InitHW selects BBU1 at register-word offset 0x60. */
+	base += ctx->task * VDEC_BBU_STRIDE;
+	core_w16(base, CORE_REG_ES_BASE_L, (es_miu >> 3) & 0xffff);
+	core_w16(base, CORE_REG_ES_BASE_H, (es_miu >> 19) & 0xffff);
+	core_w16(base, CORE_REG_ES_SIZE_L, (VDEC_ES_SIZE >> 3) & 0xffff);
+	core_w16(base, CORE_REG_ES_SIZE_H, (VDEC_ES_SIZE >> 19) & 0xffff);
+	core_w16(base, CORE_REG_BBU_CFG,
+		 core_r16(base, CORE_REG_BBU_CFG) & ~(BIT(8) | 0x0e00));
+}
+
 static int vdec_hw_boot_task(struct mso9385_vdec_ctx *ctx, bool reset_evd)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
 	const struct mso9385_vdec_fmt *fmt = ctx->out_fmt;
 	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
-	u8 *shm = d->pool_va + VDEC_SHM_OFF;
+	u32 shm_off = vdec_shm_off(ctx->task);
+	u8 *shm = d->pool_va + shm_off;
 	void __iomem *core_base = fmt->is_evd ? d->evd_base : d->hvd_base;
 	u32 nal_off, nal_miu, st = 0;
+	bool cold_boot = !d->tasks[0] && !d->tasks[1];
 	int i, ret;
 
-	/* Clear FW + ShareMem region and copy VPU-R2 firmware image */
-	memset(fw_buf, 0, VDEC_FW_MAX_SIZE + VDEC_SHM_SIZE);
-	memcpy(fw_buf, d->fw_cache, d->fw_size);
+	if (cold_boot) {
+		vpu_sw_rst(d);
+		memset(fw_buf, 0, VDEC_FW_MAX_SIZE + VDEC_SHM_SIZE);
+		memcpy(fw_buf, d->fw_cache, d->fw_size);
+		vpu_init_clocks(d);
+		vpu_cpu_setting(d, d->fw_miu);
+		hvd_evd_init_hw(d, fmt->codec_sel, fmt->is_evd, reset_evd);
 
-	/* 1. Reset VPU-R2, enable clocks, configure caches & HVD/EVD */
-	vpu_sw_rst(d);
-	vpu_init_clocks(d);
-	vpu_cpu_setting(d, d->fw_miu);
-	hvd_evd_init_hw(d, fmt->codec_sel, fmt->is_evd, reset_evd);
+		/* Populate the firmware-wide VPU boot header once. */
+		fw_buf[202] = 1;
+		*(u32 *)(fw_buf + 28) = 0;
+		*(u32 *)(fw_buf + 204) = 0xffffffff;
+		*(u32 *)(fw_buf + 16) = 0x1c9c3800;
+		*(u32 *)(fw_buf + 20) = 1;
+		*(u32 *)(fw_buf + 208) = 0;
+		*(u32 *)(fw_buf + 212) = 0;
+		*(u32 *)(fw_buf + 216) = 0;
+		*(u32 *)(fw_buf + 80) = 0xffffffff;
+		*(u32 *)(fw_buf + 84) = 0xffffffff;
+	} else {
+		/* Never reset a core, firmware or peer BBU while a task is live. */
+		memset(shm, 0, 0x8000);
+		if (fmt->is_evd)
+			core_w16(core_base, CORE_REG_CTRL,
+				 core_r16(core_base, CORE_REG_CTRL) | BIT(8));
+		vdec_setup_bbu(ctx);
+	}
 
-	/* 2. Populate VPU boot header */
-	*(u8 *)(fw_buf + 202) = 1;
-	*(u32 *)(fw_buf + 28) = 0;
-	*(u32 *)(fw_buf + 204) = 0xffffffff;
-	*(u32 *)(fw_buf + 16) = 0x1c9c3800;	/* 480 MHz */
-	*(u32 *)(fw_buf + 20) = 1;
-	*(u32 *)(fw_buf + 208) = 0;
-	*(u32 *)(fw_buf + 212) = 0;
-	*(u32 *)(fw_buf + 216) = 0;
-	*(u32 *)(fw_buf + 80) = 0xffffffff;
-
-	/* 3. Populate Task 0 HVD_ShareMem */
+	/* Populate this task's HVD_ShareMem and private DPB partition. */
 	*(u32 *)(shm + 0) = fmt->codec_sel;
-	*(u32 *)(shm + 4) = d->fb_miu;
-	*(u32 *)(shm + 8) = d->fb_size;
+	*(u32 *)(shm + 4) = ctx->fb_miu;
+	*(u32 *)(shm + 8) = ctx->fb_size;
 	*(u32 *)(shm + 12) = 0x1c9c3800;
 	*(u16 *)(shm + 28) = 1;
 	*(u16 *)(shm + 30) = 1;
@@ -937,6 +979,12 @@ static int vdec_hw_boot_task(struct mso9385_vdec_ctx *ctx, bool reset_evd)
 	*(u16 *)(shm + 4068) = 0x120;
 	if (fmt->is_evd)
 		*(u16 *)(shm + 4070) = 0x120;
+
+	if (!cold_boot) {
+		wmb();
+		mstar_flush_miu_pipe();
+		goto create;
+	}
 
 	/* DRAM CMDQ bootstrap fields */
 	*(u32 *)(fw_buf + 0x115400 + 64) = d->fw_miu;
@@ -986,11 +1034,14 @@ static int vdec_hw_boot_task(struct mso9385_vdec_ctx *ctx, bool reset_evd)
 		mstar_flush_miu_pipe();
 	}
 
-	/* 6. Create Task 0 in default dual-task VBBU mode */
+	/* Set the firmware-wide mode before creating the first task. */
 	ret = vdec_send_cmd_mbox(d, VPU_CMD_DUAL_MODE, 0, 0);
 	if (ret)
 		goto err_stop;
-	ret = vdec_send_cmd_mbox(d, VPU_CMD_TASK_CREATE, VDEC_SHM_OFF, 0);
+create:
+	/* TaskCreate encodes the hardware BBU in argument bits 31:28. */
+	ret = vdec_send_cmd_mbox(d, VPU_CMD_TASK_CREATE,
+				 shm_off | ((u32)ctx->task << 28), ctx->task);
 	if (ret)
 		goto err_stop;
 
@@ -1009,11 +1060,12 @@ static int vdec_hw_boot_task(struct mso9385_vdec_ctx *ctx, bool reset_evd)
 
 	for (i = 0; i < 500; i++) {
 		rmb();
-		if (READ_ONCE(fw_buf[48]) == 2 || READ_ONCE(shm[SHM_INIT_DONE_OFF]))
+		if (READ_ONCE(fw_buf[48 + ctx->task]) == 2 ||
+		    READ_ONCE(shm[SHM_INIT_DONE_OFF]))
 			break;
 		usleep_range(500, 1000);
 	}
-	if (READ_ONCE(fw_buf[48]) == 0) {
+	if (READ_ONCE(fw_buf[48 + ctx->task]) == 0) {
 		dev_err(d->dev, "VPU TaskCreate failed (codec=%u err=%#x)\n",
 			fmt->codec_sel, *(u16 *)(shm + SHM_ERR_CODE_OFF));
 		ret = -EIO;
@@ -1038,46 +1090,47 @@ static int vdec_hw_boot_task(struct mso9385_vdec_ctx *ctx, bool reset_evd)
 			 (nal_miu2 >> 19) & 0xffff);
 		core_w16(d->hvd_base, CORE_REG_VP8_NAL1_SIZE, 0x1ff);
 	} else {
-		core_w16(core_base, CORE_REG_NAL_BASE_L,
+		core_w16(core_base + ctx->task * VDEC_BBU_STRIDE, CORE_REG_NAL_BASE_L,
 			 (nal_miu >> 3) & 0xffff);
-		core_w16(core_base, CORE_REG_NAL_BASE_H,
+		core_w16(core_base + ctx->task * VDEC_BBU_STRIDE, CORE_REG_NAL_BASE_H,
 			 (nal_miu >> 19) & 0xffff);
-		core_w16(core_base, CORE_REG_NAL_SIZE, 0x1ff);
+		core_w16(core_base + ctx->task * VDEC_BBU_STRIDE, CORE_REG_NAL_SIZE, 0x1ff);
 	}
 
 	/* 8. Send CodecKey + TaskStart */
 	ret = vdec_send_cmd_mbox(d, VPU_CMD_CODEC_KEY,
-				 0xfe020000 | (fmt->codec_sel & 0xf), 0);
+				 0xfe020000 | (fmt->codec_sel & 0xf), ctx->task);
 	if (ret)
 		goto err_stop;
-	ret = vdec_send_cmd_mbox(d, VPU_CMD_TASK_START, 0, 0);
+	ret = vdec_send_cmd_mbox(d, VPU_CMD_TASK_START, 0, ctx->task);
 	if (ret)
 		goto err_stop;
 
 	for (i = 0; i < 500; i++) {
 		rmb();
-		if (READ_ONCE(fw_buf[48]) == 4 &&
+		if (READ_ONCE(fw_buf[48 + ctx->task]) == 4 &&
 		    READ_ONCE(shm[SHM_INIT_DONE_OFF]))
 			break;
 		usleep_range(500, 1000);
 	}
 	ctx->vbbu_off = READ_ONCE(*(u32 *)(shm + SHM_VBBU_OFF_FIELD));
-	if (!READ_ONCE(shm[SHM_INIT_DONE_OFF]) || !ctx->vbbu_off) {
-		dev_err(d->dev, "VPU InitDone timeout (codec=%u t0=%u err=%#x)\n",
-			fmt->codec_sel, fw_buf[48],
+	if (READ_ONCE(fw_buf[48 + ctx->task]) != 4 ||
+	    !READ_ONCE(shm[SHM_INIT_DONE_OFF]) || !ctx->vbbu_off) {
+		dev_err(d->dev, "VPU InitDone timeout (codec=%u task=%u state=%u err=%#x)\n",
+			fmt->codec_sel, ctx->task, fw_buf[48 + ctx->task],
 			*(u16 *)(shm + SHM_ERR_CODE_OFF));
 		ret = -ETIMEDOUT;
 		goto err_stop;
 	}
 
 	/* 9. Enable DispQ outside mode and start playback */
-	vdec_send_cmd_dram(d, HVD_CMD_ENABLE_DISPQ, 1, 0);
-	vdec_send_cmd_dram(d, HVD_CMD_DISP_OUTSIDE, 1, 0);
+	vdec_send_cmd_dram(d, HVD_CMD_ENABLE_DISPQ, 1, ctx->task);
+	vdec_send_cmd_dram(d, HVD_CMD_DISP_OUTSIDE, 1, ctx->task);
 	usleep_range(2000, 3000);
 	shm[3415] &= ~2;
 	wmb();
 	mstar_flush_miu_pipe();
-	vdec_send_cmd_dram(d, HVD_CMD_PLAY, 0, 0);
+	vdec_send_cmd_dram(d, HVD_CMD_PLAY, 0, ctx->task);
 	usleep_range(3000, 4000);
 
 	ctx->dispq_size = READ_ONCE(*(u16 *)(shm + SHM_DISPQ_SIZE_OFF));
@@ -1092,6 +1145,10 @@ static int vdec_hw_boot_task(struct mso9385_vdec_ctx *ctx, bool reset_evd)
 	return 0;
 
 err_stop:
+	if (!cold_boot) {
+		vdec_send_cmd_mbox(d, VPU_CMD_TASK_DELETE, ctx->task, 0);
+		return ret;
+	}
 	vpu_sw_rst(d);
 	vpu_gate_clocks(d);
 	return ret;
@@ -1506,7 +1563,7 @@ static void vdec_hw_stop(struct mso9385_vdec_ctx *ctx)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
 	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
-	u8 *shm = d->pool_va + VDEC_SHM_OFF;
+	u8 *shm = d->pool_va + vdec_shm_off(ctx->task);
 	int i;
 	u16 v;
 
@@ -1538,13 +1595,17 @@ static void vdec_hw_stop(struct mso9385_vdec_ctx *ctx)
 	if (ctx->out_fmt->is_mvd)
 		mvd_send_cmd(d, 0x02, 0, 0, 0, 0, 0); /* HAL_MVD_Stop */
 
-	vdec_send_cmd_mbox(d, VPU_CMD_TASK_DELETE, 0, 0);
+	vdec_send_cmd_mbox(d, VPU_CMD_TASK_DELETE, ctx->task, 0);
 	for (i = 0; i < 200; i++) {
 		rmb();
-		if (READ_ONCE(fw_buf[48]) == 0)
+		if (READ_ONCE(fw_buf[48 + ctx->task]) == 0)
 			break;
 		usleep_range(500, 1000);
 	}
+	ctx->hw_started = false;
+	d->tasks[ctx->task] = NULL;
+	if (d->tasks[0] || d->tasks[1])
+		return;
 
 	/*
 	 * Keep EVD primed across healthy AVS2 sessions; reset EVD on other
@@ -1563,7 +1624,6 @@ static void vdec_hw_stop(struct mso9385_vdec_ctx *ctx)
 
 	vpu_sw_rst(d);
 	vpu_gate_clocks(d);
-	ctx->hw_started = false;
 }
 
 /* --------------------------------------------------------------------------
@@ -2065,7 +2125,7 @@ static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
 	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
-	u8 *es_buf = d->pool_va + VDEC_ES_OFF;
+	u8 *es_buf = d->pool_va + VDEC_ES_OFF + ctx->task * VDEC_ES_SIZE;
 	u8 *vbbu = fw_buf + ctx->vbbu_off;
 	bool fed_any = false;
 
@@ -2149,7 +2209,7 @@ static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 
 	if (ctx->draining && !ctx->data_end_sent &&
 	    !v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx)) {
-		vdec_send_cmd_dram(d, HVD_CMD_DATA_END, 1, 0);
+		vdec_send_cmd_dram(d, HVD_CMD_DATA_END, 1, ctx->task);
 		ctx->data_end_sent = true;
 		ctx->idle_polls = 0;
 		fed_any = true;
@@ -2311,7 +2371,7 @@ static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
 static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
-	u8 *shm = d->pool_va + VDEC_SHM_OFF;
+	u8 *shm = d->pool_va + vdec_shm_off(ctx->task);
 	bool harvested = false;
 	int budget = 16;
 
@@ -2388,8 +2448,8 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 			WRITE_ONCE(*(u32 *)(f + 36), 2);
 			wmb();
 			mstar_flush_miu_pipe();
-			vdec_send_cmd_dram(d, HVD_CMD_VIEW_FRAME, vid, 0);
-			vdec_send_cmd_dram(d, HVD_CMD_FREE_FRAME, vid, 0);
+			vdec_send_cmd_dram(d, HVD_CMD_VIEW_FRAME, vid, ctx->task);
+			vdec_send_cmd_dram(d, HVD_CMD_FREE_FRAME, vid, ctx->task);
 			ctx->dispq_rd = (ctx->dispq_rd + 1) % ctx->dispq_size;
 			continue;
 		}
@@ -2460,10 +2520,10 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 			u64 uv_need = (u64)pitch * ALIGN(height / 2, tile_h);
 
 			if (dst_va &&
-			    luma_miu >= d->fb_miu &&
-			    chroma_miu >= d->fb_miu &&
-			    (u64)(luma_miu - d->fw_miu) + y_need <= d->pool_size &&
-			    (u64)(chroma_miu - d->fw_miu) + uv_need <= d->pool_size) {
+			    luma_miu >= ctx->fb_miu &&
+			    chroma_miu >= ctx->fb_miu &&
+			    (u64)(luma_miu - ctx->fb_miu) + y_need <= ctx->fb_size &&
+			    (u64)(chroma_miu - ctx->fb_miu) + uv_need <= ctx->fb_size) {
 				const u8 *src_y = (const u8 *)d->pool_va + (luma_miu - d->fw_miu);
 				const u8 *src_uv = (const u8 *)d->pool_va + (chroma_miu - d->fw_miu);
 
@@ -2479,9 +2539,9 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 
 					if (depth != 10 || pitch < ALIGN(width, 32) ||
 					    pitch2 < ALIGN(width, EVD_2BIT_TILE_W) / 4 ||
-					    luma2_miu < d->fb_miu || chroma2_miu < d->fb_miu ||
-					    (u64)(luma2_miu - d->fw_miu) + y2_need > d->pool_size ||
-					    (u64)(chroma2_miu - d->fw_miu) + uv2_need > d->pool_size) {
+					    luma2_miu < ctx->fb_miu || chroma2_miu < ctx->fb_miu ||
+					    (u64)(luma2_miu - ctx->fb_miu) + y2_need > ctx->fb_size ||
+					    (u64)(chroma2_miu - ctx->fb_miu) + uv2_need > ctx->fb_size) {
 						state = VB2_BUF_STATE_ERROR;
 					} else {
 						const u8 *y2 = (const u8 *)d->pool_va + (luma2_miu - d->fw_miu);
@@ -2520,8 +2580,8 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 		WRITE_ONCE(*(u32 *)(f + 36), 2);
 		wmb();
 		mstar_flush_miu_pipe();
-		vdec_send_cmd_dram(d, HVD_CMD_VIEW_FRAME, vid, 0);
-		vdec_send_cmd_dram(d, HVD_CMD_FREE_FRAME, vid, 0);
+		vdec_send_cmd_dram(d, HVD_CMD_VIEW_FRAME, vid, ctx->task);
+		vdec_send_cmd_dram(d, HVD_CMD_FREE_FRAME, vid, ctx->task);
 		{
 			u16 qsz = READ_ONCE(*(u16 *)(shm + SHM_DISPQ_SIZE_OFF));
 
@@ -2548,7 +2608,7 @@ static void vdec_check_eos(struct mso9385_vdec_ctx *ctx)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
 	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
-	u8 *shm = d->pool_va + VDEC_SHM_OFF;
+	u8 *shm = d->pool_va + vdec_shm_off(ctx->task);
 
 	if (!ctx->draining || !ctx->data_end_sent || ctx->eos_sent ||
 	    ctx->drc_pending || !ctx->cap_streaming)
@@ -2628,13 +2688,10 @@ static void vdec_worker(struct work_struct *work)
 static irqreturn_t vdec_irq_handler(int irq, void *priv)
 {
 	struct mso9385_vdec_dev *d = priv;
-	struct mso9385_vdec_ctx *ctx = READ_ONCE(d->active_ctx);
 	void __iomem *base = (irq == d->evd_irq) ? d->evd_base : d->hvd_base;
 
 	/* Read & clear interrupt status */
 	core_r16(base, CORE_REG_ISR_STAT);
-	if (ctx && ctx->hw_started)
-		mod_delayed_work(d->wq, &ctx->worker, 0);
 
 	return IRQ_HANDLED;
 }
@@ -2758,17 +2815,26 @@ static int vdec_start_streaming(struct vb2_queue *vq, unsigned int count)
 
 		if (!ctx->hw_started) {
 			mutex_lock(&d->hw_mutex);
-			if (d->active_ctx && d->active_ctx != ctx) {
+			if ((d->tasks[0] && d->tasks[1]) ||
+			    ((d->tasks[0] || d->tasks[1]) &&
+			     (!vdec_dual_capable(ctx->out_fmt) ||
+			      (d->tasks[0] && !vdec_dual_capable(d->tasks[0]->out_fmt)) ||
+			      (d->tasks[1] && !vdec_dual_capable(d->tasks[1]->out_fmt))))) {
 				mutex_unlock(&d->hw_mutex);
 				ret = -EBUSY;
 				goto err_ret;
 			}
+			ctx->task = d->tasks[0] ? 1 : 0;
+			ctx->fb_size = vdec_dual_capable(ctx->out_fmt) ?
+				      round_down(d->fb_size / VDEC_MAX_TASKS, 0x1000) :
+				      d->fb_size;
+			ctx->fb_miu = d->fb_miu + ctx->task * ctx->fb_size;
 			ret = vdec_hw_start(ctx);
 			if (ret) {
 				mutex_unlock(&d->hw_mutex);
 				goto err_ret;
 			}
-			WRITE_ONCE(d->active_ctx, ctx);
+			d->tasks[ctx->task] = ctx;
 			mutex_unlock(&d->hw_mutex);
 		}
 		ctx->out_streaming = true;
@@ -2800,10 +2866,7 @@ static void vdec_stop_streaming(struct vb2_queue *vq)
 		mutex_lock(&d->dev_mutex);
 
 		mutex_lock(&d->hw_mutex);
-		if (d->active_ctx == ctx) {
-			vdec_hw_stop(ctx);
-			WRITE_ONCE(d->active_ctx, NULL);
-		}
+		vdec_hw_stop(ctx);
 		mutex_unlock(&d->hw_mutex);
 
 		ctx->draining = false;
@@ -3263,10 +3326,7 @@ static int vdec_release(struct file *file)
 	mutex_unlock(&d->dev_mutex);
 
 	mutex_lock(&d->hw_mutex);
-	if (d->active_ctx == ctx) {
-		vdec_hw_stop(ctx);
-		WRITE_ONCE(d->active_ctx, NULL);
-	}
+	vdec_hw_stop(ctx);
 	mutex_unlock(&d->hw_mutex);
 
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
