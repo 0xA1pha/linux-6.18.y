@@ -21,6 +21,7 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/time64.h>
+#include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
@@ -167,6 +168,9 @@ MODULE_PARM_DESC(p010_output,
 #define VDEC_CODEC_VP9		8
 #define VDEC_CODEC_AVS2		10
 #define VDEC_CODEC_MVD_MPEG4	0x00
+#define VDEC_CODEC_MVD_H263	0x01
+#define VDEC_CODEC_MVD_VC1	0x04
+#define VDEC_CODEC_MVD_WMV3	0x05
 #define VDEC_CODEC_MVD_MPEG2	0x10
 
 /* VPU Firmware Commands */
@@ -188,6 +192,8 @@ MODULE_PARM_DESC(p010_output,
 #define MVD_SLQ_OFF		0x120000
 #define MVD_SLQ_SIZE		0x2000
 #define MVD_INT_BUF_OFF		VDEC_SHM_OFF
+#define MVD_FRAME_INFO_OFF	0x1000
+#define MVD_SLQ_RPTR_OFF	(MVD_FRAME_INFO_OFF + 4)
 #define MVD_SHM_MAGIC0		0x08043656
 #define MVD_SHM_MAGIC1		0x00000377
 #define MVD_TRAILER_LEN		256
@@ -322,6 +328,24 @@ static const struct mso9385_vdec_fmt vdec_out_fmts[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_MPEG4,
 		.codec_sel = VDEC_CODEC_MVD_MPEG4,
+		.is_mvd = true,
+		.is_output = true,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_H263,
+		.codec_sel = VDEC_CODEC_MVD_H263,
+		.is_mvd = true,
+		.is_output = true,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_VC1_ANNEX_G,
+		.codec_sel = VDEC_CODEC_MVD_VC1,
+		.is_mvd = true,
+		.is_output = true,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_VC1_ANNEX_L,
+		.codec_sel = VDEC_CODEC_MVD_WMV3,
 		.is_mvd = true,
 		.is_output = true,
 	},
@@ -1822,27 +1846,25 @@ static bool vdec_es_space_available(struct mso9385_vdec_ctx *ctx,
 	return false;
 }
 
-static bool mvd_push_slq_packet(struct mso9385_vdec_ctx *ctx,
+static u32 mvd_slq_read_offset(struct mso9385_vdec_ctx *ctx)
+{
+	struct mso9385_vdec_dev *d = ctx->dev;
+	u8 *shm = d->pool_va + VDEC_SHM_OFF;
+	u32 start = d->fw_miu + MVD_SLQ_OFF;
+	u32 offset = (READ_ONCE(*(u32 *)(shm + MVD_SLQ_RPTR_OFF)) << 3) - start;
+
+	return offset < MVD_SLQ_SIZE ? offset : 0;
+}
+
+static void mvd_push_slq_packet(struct mso9385_vdec_ctx *ctx,
 				u32 es_off, u32 pkt_len, u64 ts_ns)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
 	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
 	u8 *shm = d->pool_va + VDEC_SHM_OFF;
-	u32 slq_start = d->fw_miu + MVD_SLQ_OFF;
-	u32 slq_rptr_miu, slq_rptr_off, next_wptr, idx;
+	u32 idx;
 	u32 es_start, es_end;
 	u8 *slq_ent, *pts_ent;
-
-	rmb();
-	slq_rptr_miu = READ_ONCE(*(u32 *)(shm + 0x15304)) << 3;
-	if (slq_rptr_miu >= slq_start && slq_rptr_miu < slq_start + MVD_SLQ_SIZE)
-		slq_rptr_off = slq_rptr_miu - slq_start;
-	else
-		slq_rptr_off = 0;
-
-	next_wptr = (ctx->slq_wptr + 8) % MVD_SLQ_SIZE;
-	if (next_wptr == slq_rptr_off)
-		return false;
 
 	idx = ctx->slq_wptr >> 3;
 	pts_ent = shm + 0xb200 + idx * 0x20;
@@ -1858,37 +1880,28 @@ static bool mvd_push_slq_packet(struct mso9385_vdec_ctx *ctx,
 	slq_ent = fw_buf + MVD_SLQ_OFF + ctx->slq_wptr;
 	*(u32 *)(slq_ent + 0) = es_end;
 	*(u32 *)(slq_ent + 4) = es_start;
+	ctx->es_wptr = es_off + pkt_len;
+	if (ctx->out_fmt->codec_sel != VDEC_CODEC_MVD_WMV3)
+		ctx->es_wptr = ALIGN(ctx->es_wptr, 16);
+	ctx->es_wptr %= VDEC_ES_SIZE;
+	ctx->slq_es_end[idx] = ctx->es_wptr;
+	ctx->slq_wptr = (ctx->slq_wptr + 8) % MVD_SLQ_SIZE;
 	wmb();
 	mstar_flush_miu_pipe();
-
-	ctx->es_wptr = es_off + ALIGN(pkt_len, 16);
-	if (ctx->es_wptr >= VDEC_ES_SIZE)
-		ctx->es_wptr = 0;
-	ctx->slq_es_end[idx] = ctx->es_wptr;
-	ctx->slq_wptr = next_wptr;
-
-	mvd_send_addr_cmd(d, 0x62, slq_start + ctx->slq_wptr, 0);
-	return true;
+	mvd_send_addr_cmd(d, 0x62, d->fw_miu + MVD_SLQ_OFF + ctx->slq_wptr, 0);
 }
 
 static bool mvd_es_space_available(struct mso9385_vdec_ctx *ctx,
 				   u32 *out_off, u32 req_len)
 {
-	struct mso9385_vdec_dev *d = ctx->dev;
-	u8 *shm = d->pool_va + VDEC_SHM_OFF;
-	u32 slq_start = d->fw_miu + MVD_SLQ_OFF;
-	u32 aligned_len = ALIGN(req_len, 16);
-	u32 slq_rptr_miu, slq_rptr_off, es_rptr;
+	u32 aligned_len = ctx->out_fmt->codec_sel == VDEC_CODEC_MVD_WMV3 ?
+			  req_len : ALIGN(req_len, 16);
+	u32 slq_rptr_off, es_rptr;
 
 	if (aligned_len >= VDEC_ES_SIZE - 4096)
 		return false;
 
-	rmb();
-	slq_rptr_miu = READ_ONCE(*(u32 *)(shm + 0x15304)) << 3;
-	if (slq_rptr_miu >= slq_start && slq_rptr_miu < slq_start + MVD_SLQ_SIZE)
-		slq_rptr_off = slq_rptr_miu - slq_start;
-	else
-		slq_rptr_off = 0;
+	slq_rptr_off = mvd_slq_read_offset(ctx);
 
 	if ((ctx->slq_wptr + 8) % MVD_SLQ_SIZE == slq_rptr_off)
 		return false;
@@ -1925,12 +1938,17 @@ static bool vdec_feed_output_mvd(struct mso9385_vdec_ctx *ctx)
 	struct mso9385_vdec_dev *d = ctx->dev;
 	u8 *es_buf = d->pool_va + VDEC_ES_OFF;
 	bool fed_any = false;
+	u8 codec = ctx->out_fmt->codec_sel;
+	bool wmv3 = codec == VDEC_CODEC_MVD_WMV3;
+	bool h263 = codec == VDEC_CODEC_MVD_H263;
 
 	while (ctx->out_streaming) {
 		struct vb2_v4l2_buffer *src_vbuf;
 		unsigned long payload, req_len;
+		bool sequence;
 		u32 es_off;
-		void *src_va;
+		u8 *dst;
+		const u8 *src_va;
 		u64 ts_ns;
 
 		src_vbuf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
@@ -1946,24 +1964,56 @@ static bool vdec_feed_output_mvd(struct mso9385_vdec_ctx *ctx)
 			continue;
 		}
 
-		req_len = payload;
+		sequence = wmv3 && !ctx->out_seq;
+		/* WMV3 starts with four bytes of sequence data in a separate buffer. */
+		src_va = vb2_plane_vaddr(&src_vbuf->vb2_buf, 0);
+		if (sequence && (!src_va || payload != 4 || !(src_va[3] & BIT(0)))) {
+			dev_dbg(d->dev, "MVD needs a four-byte RTM WMV3 sequence header\n");
+			vb2_queue_error(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx));
+			vb2_queue_error(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
+			ctx->eos_sent = true;
+			return fed_any;
+		}
+		req_len = sequence ? 36 : payload + (wmv3 ? 8 : 0);
+		if (h263)
+			req_len += MVD_TRAILER_LEN;
 		if (!mvd_es_space_available(ctx, &es_off, req_len))
 			break;
 
 		src_vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
-		src_va = vb2_plane_vaddr(&src_vbuf->vb2_buf, 0);
+		if (!src_va) {
+			v4l2_m2m_buf_done(src_vbuf, VB2_BUF_STATE_ERROR);
+			fed_any = true;
+			continue;
+		}
 		ts_ns = src_vbuf->vb2_buf.timestamp;
 		ctx->last_pts_ns = ts_ns;
+		dst = es_buf + es_off;
 
-		if (src_va && req_len <= VDEC_ES_SIZE - es_off) {
-			memcpy(es_buf + es_off, src_va, payload);
-			wmb();
-			mstar_flush_miu_pipe();
-
-			if (mvd_push_slq_packet(ctx, es_off, req_len, ts_ns))
-				ctx->out_seq++;
+		if (sequence) {
+			/* RCV sequence layer from the stock MsVdecRCVParseExtraData. */
+			put_unaligned_le32(0xc5000099, dst);
+			put_unaligned_le32(4, dst + 4);
+			memcpy(dst + 8, src_va, 4);
+			put_unaligned_le32(ctx->out_pix.height, dst + 12);
+			put_unaligned_le32(ctx->out_pix.width, dst + 16);
+			put_unaligned_le32(12, dst + 20);
+			memset(dst + 24, 0, 8);
+			put_unaligned_le32(30, dst + 32);
+		} else {
+			if (wmv3) {
+				put_unaligned_le32(payload, dst);
+				put_unaligned_le32(0xff00a55a, dst + 4);
+				dst += 8;
+			}
+			memcpy(dst, src_va, payload);
+			if (h263) {
+				memset(dst + payload, 0, 2);
+				memset(dst + payload + 2, 0xff, MVD_TRAILER_LEN - 2);
+			}
 		}
-
+		mvd_push_slq_packet(ctx, es_off, req_len, ts_ns);
+		ctx->out_seq++;
 		v4l2_m2m_buf_done(src_vbuf, VB2_BUF_STATE_DONE);
 		fed_any = true;
 	}
@@ -1974,25 +2024,37 @@ static bool vdec_feed_output_mvd(struct mso9385_vdec_ctx *ctx)
 			0x00, 0x00, 0x01, 0xc6, 0xaa, 0xbb, 0xcc, 0xdd,
 			0xee, 0xff, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
 		};
+		static const u8 h263_eos_pat[] = {
+			0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+			0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0xaa, 0xbb,
+			0xcc, 0xdd, 0xee, 0xff,
+		};
 		u32 es_off;
-		u32 eos_len = sizeof(mvd_eos_pat) + MVD_TRAILER_LEN;
+		u32 eos_len = h263 ? 2048 : sizeof(mvd_eos_pat) + MVD_TRAILER_LEN;
 
 		if (mvd_es_space_available(ctx, &es_off, eos_len)) {
 			u8 *dst = es_buf + es_off;
 
-			memcpy(dst, mvd_eos_pat, sizeof(mvd_eos_pat));
-			*(u32 *)(dst + 16) = 0xbe010000;
-			*(u32 *)(dst + 20) = 0xbe010000;
-			memset(dst + 24, 0xff, MVD_TRAILER_LEN - 8);
-			wmb();
-			mstar_flush_miu_pipe();
-
-			if (mvd_push_slq_packet(ctx, es_off, eos_len,
-						ctx->last_pts_ns)) {
-				ctx->data_end_sent = true;
-				ctx->idle_polls = 0;
-				fed_any = true;
+			/* HAL_MVD_GenPattern selects the flush marker by codec. */
+			if (h263) {
+				memcpy(dst, h263_eos_pat, sizeof(h263_eos_pat));
+				memset(dst + sizeof(h263_eos_pat), 0xff,
+				       eos_len - sizeof(h263_eos_pat));
+			} else {
+				memcpy(dst, mvd_eos_pat, sizeof(mvd_eos_pat));
+				if (codec == VDEC_CODEC_MVD_VC1 || wmv3)
+					dst[3] = 0xff;
+				put_unaligned_le32(0xbe010000, dst + 16);
+				put_unaligned_le32(0xbe010000, dst + 20);
+				memset(dst + 24, 0xff, MVD_TRAILER_LEN - 8);
 			}
+			if (h263)
+				mvd_send_cmd(d, 0x88, 1, 0, 0, 0, 0);
+
+			mvd_push_slq_packet(ctx, es_off, eos_len, ctx->last_pts_ns);
+			ctx->data_end_sent = true;
+			ctx->idle_polls = 0;
+			fed_any = true;
 		}
 	}
 
@@ -2487,29 +2549,27 @@ static void vdec_check_eos(struct mso9385_vdec_ctx *ctx)
 	struct mso9385_vdec_dev *d = ctx->dev;
 	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
 	u8 *shm = d->pool_va + VDEC_SHM_OFF;
-	u8 *vbbu = fw_buf + ctx->vbbu_off;
-	u32 head, tail;
-	u16 decq, dispq;
 
 	if (!ctx->draining || !ctx->data_end_sent || ctx->eos_sent ||
 	    ctx->drc_pending || !ctx->cap_streaming)
 		return;
 
 	rmb();
-	head = READ_ONCE(*(u32 *)(vbbu + 0));
-	tail = READ_ONCE(*(u32 *)(vbbu + 32));
 	if (ctx->out_fmt->is_mvd) {
 		u8 *dq = fw_buf + MVD_DISPQ_OFF;
 		u32 dq_rd = READ_ONCE(*(u32 *)(dq + 0));
 		u32 dq_wr = READ_ONCE(*(u32 *)(dq + 32));
 
-		if (head == tail && dq_rd == dq_wr)
+		if (ctx->slq_wptr == mvd_slq_read_offset(ctx) && dq_rd == dq_wr)
 			ctx->idle_polls++;
 		else
 			ctx->idle_polls = 0;
 	} else {
-		decq = READ_ONCE(*(u16 *)(shm + SHM_DECQ_NUM_OFF));
-		dispq = READ_ONCE(*(u16 *)(shm + SHM_DISPQ_NUM_OFF));
+		u8 *vbbu = fw_buf + ctx->vbbu_off;
+		u32 head = READ_ONCE(*(u32 *)(vbbu + 0));
+		u32 tail = READ_ONCE(*(u32 *)(vbbu + 32));
+		u16 decq = READ_ONCE(*(u16 *)(shm + SHM_DECQ_NUM_OFF));
+		u16 dispq = READ_ONCE(*(u16 *)(shm + SHM_DISPQ_NUM_OFF));
 
 		if (head == tail && decq == 0 && dispq == 0)
 			ctx->idle_polls++;
