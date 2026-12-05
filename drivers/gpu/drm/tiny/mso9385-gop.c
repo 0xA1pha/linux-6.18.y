@@ -699,6 +699,12 @@ struct mso9385_audio {
 	bool hw_inited;
 	bool dsp_loaded;
 
+	/* DAC0..3 belong to the analog mixer, not the HDMI/decoder source muxes. */
+	bool lineout_powered;
+	bool dac_enabled[4];
+	u8 dac_route[4];		/* 0 = SE-DSP CH6, 1 = SE-DSP CH5 */
+	u8 dac_volume[4];		/* 0..127, inverse hardware attenuation */
+
 	bool tx_active;
 	bool tx_muted;
 	bool tx_nonpcm;
@@ -3322,6 +3328,242 @@ static const struct mso9385_aud_reg mso9385_aud_init_seq[] = {
 	{ 0x112a20, 0x40, 0x40 }, { AUD_REG_DELAY, 0, 1 }, { 0x112a20, 0x40, 0x00 },
 };
 
+/*
+ * utpa2k.ko: _HAL_AUDIO_LineOut_HwEnable (0x2e5d60), .rodata
+ * AudioLineOutPowerOnTbl (0x245c8) / PowerDownTbl (0x246c0).
+ * The vendor interpreter skips the two 0xffffff/0xff/1 records: only
+ * marker mask 1 requests a delay. Keep the actual register-write order.
+ * This block is also the DAC clock/power domain; do not gate shared DSP,
+ * HwDma_Reader1, HDMI or Audio R2 clocks when switching an analog output.
+ */
+static const struct mso9385_aud_reg mso9385_lineout_on_seq[] = {
+	{ 0x112cdc, 0xff, 0xf0 }, { 0x112cdd, 0xff, 0x3f },
+	{ 0x112cde, 0xff, 0x00 }, { 0x112cdf, 0xff, 0x00 },
+	{ 0x112ce6, 0xff, 0x01 }, { 0x112ce7, 0xff, 0x00 },
+	{ 0x112ce8, 0xff, 0x00 }, { 0x112ce9, 0xff, 0x80 },
+	{ 0x112cec, 0xff, 0x10 }, { 0x112ced, 0xff, 0x00 },
+	{ 0x112cee, 0xff, 0x00 }, { 0x112cef, 0xff, 0x00 },
+	{ 0x112cde, 0xff, 0x00 }, { 0x112cdf, 0xff, 0x08 },
+	{ 0x112cec, 0xff, 0x08 }, { 0x112ced, 0xff, 0x00 },
+	{ 0x112cee, 0xff, 0x00 }, { 0x112cef, 0xff, 0x10 },
+	{ 0x112ce6, 0xff, 0x00 }, { 0x112ce7, 0xff, 0x00 },
+	{ 0x112cdc, 0xff, 0x00 }, { 0x112cdd, 0xff, 0x00 },
+	{ 0x112ce8, 0xff, 0x00 }, { 0x112ce9, 0xff, 0x00 },
+	{ 0x112cec, 0xff, 0x00 }, { 0x112ced, 0xff, 0x00 },
+	{ 0x112cee, 0xff, 0x00 }, { 0x112cef, 0xff, 0x00 },
+};
+
+static const struct mso9385_aud_reg mso9385_lineout_off_seq[] = {
+	{ 0x112cec, 0x18, 0x18 }, { 0x112ce9, 0xc0, 0xc0 },
+	{ 0x112ce9, 0x30, 0x20 }, { 0x112cec, 0x08, 0x00 },
+	{ 0x112ce9, 0x40, 0x00 }, { 0x112ce9, 0x30, 0x00 },
+	{ 0x112cdc, 0x30, 0x30 }, { 0x112cdd, 0x22, 0x22 },
+	{ 0x112cdf, 0x08, 0x08 }, { 0x112ce6, 0x01, 0x01 },
+};
+
+/* init_lock protects the cached controls and analog register sequences. */
+static void mso9385_audio_lineout_power(struct mso9385_gop *gop, bool enable)
+{
+	unsigned int i;
+
+	/* Digital DAC mute replaces the board-specific vendor mute GPIO. */
+	for (i = 0; i < ARRAY_SIZE(gop->audio.dac_enabled); i++)
+		mso9385_aud_wb(gop, 0x112d01 + 2 * i, 0x80, 0x80);
+	if (enable)
+		mso9385_aud_write_tbl(gop, mso9385_lineout_on_seq,
+				      ARRAY_SIZE(mso9385_lineout_on_seq));
+	else
+		mso9385_aud_write_tbl(gop, mso9385_lineout_off_seq,
+				      ARRAY_SIZE(mso9385_lineout_off_seq));
+	gop->audio.lineout_powered = enable;
+}
+
+static void mso9385_audio_dac_apply(struct mso9385_gop *gop, unsigned int dac)
+{
+	struct mso9385_audio *aud = &gop->audio;
+	u32 volume_reg = 0x112d00 + 2 * dac;
+	unsigned int shift = (dac & 1) * 4;
+	u8 source = aud->dac_route[dac] ? 6 : 5;
+
+	/*
+	 * HAL_AUDIO_SetInternalPath (0x2e3e04): outputs 0..3 are the
+	 * four nibbles in 0x112d50/51. CH6/CH5 select values are 5/6.
+	 * Do not change 0x112c65/67 (source-owned DSP inputs), 0x112d54
+	 * (HDMI mux), or any R2 SHM/Non-PCM state here.
+	 */
+	mso9385_aud_wb(gop, volume_reg + 1, 0x80, 0x80);
+	mso9385_aud_wb(gop, 0x112d50 + dac / 2, 0x0f << shift,
+			 source << shift);
+	/* HAL_SOUND_AbsoluteVolume: coarse [14:8], fine [7:5], mute [15]. */
+	mso9385_aud_wb(gop, volume_reg + 1, 0x7f, 127 - aud->dac_volume[dac]);
+	mso9385_aud_wb(gop, volume_reg, 0xe0, 0);
+	mso9385_aud_wb(gop, 0x112d22, BIT(dac), BIT(dac));
+	mso9385_aud_wb(gop, volume_reg + 1, 0x80,
+			 aud->dac_enabled[dac] &&
+			 (aud->dac_route[dac] || !aud->tx_nonpcm) ? 0 : 0x80);
+}
+
+static struct mso9385_gop *mso9385_audio_control_gop(struct snd_kcontrol *kctl)
+{
+	return dev_get_drvdata(snd_soc_kcontrol_component(kctl)->dev);
+}
+
+static int mso9385_dac_switch_get(struct snd_kcontrol *kctl,
+				struct snd_ctl_elem_value *value)
+{
+	struct mso9385_audio *aud = &mso9385_audio_control_gop(kctl)->audio;
+
+	mutex_lock(&aud->init_lock);
+	value->value.integer.value[0] = aud->dac_enabled[kctl->private_value];
+	mutex_unlock(&aud->init_lock);
+	return 0;
+}
+
+static int mso9385_dac_switch_put(struct snd_kcontrol *kctl,
+				struct snd_ctl_elem_value *value)
+{
+	struct mso9385_gop *gop = mso9385_audio_control_gop(kctl);
+	struct mso9385_audio *aud = &gop->audio;
+	unsigned int dac = kctl->private_value, i;
+	bool enable = !!value->value.integer.value[0], any = false;
+	u8 status;
+	int ret = 0;
+
+	mutex_lock(&aud->init_lock);
+	if (enable == aud->dac_enabled[dac])
+		goto out;
+	/*
+	 * Attach to an already booted source; a mixer operation must never
+	 * reset the shared DSP or start/reconfigure a decoder/HDMI stream.
+	 * Start PCM or ADEC before enabling a DAC for the first time.
+	 */
+	status = mso9385_aud_rb(gop, 0x112eae);
+	if (enable && status != 0xe3 && status != 0xf2) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	aud->dac_enabled[dac] = enable;
+	for (i = 0; i < ARRAY_SIZE(aud->dac_enabled); i++)
+		any |= aud->dac_enabled[i];
+	if (any && !aud->lineout_powered)
+		mso9385_audio_lineout_power(gop, true);
+	mso9385_audio_dac_apply(gop, dac);
+	if (!any)
+		mso9385_audio_lineout_power(gop, false);
+	ret = 1;
+out:
+	mutex_unlock(&aud->init_lock);
+	return ret;
+}
+
+static int mso9385_dac_volume_info(struct snd_kcontrol *kctl,
+				 struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = 1;
+	info->value.integer.min = 0;
+	info->value.integer.max = 127;
+	return 0;
+}
+
+static int mso9385_dac_volume_get(struct snd_kcontrol *kctl,
+				struct snd_ctl_elem_value *value)
+{
+	struct mso9385_audio *aud = &mso9385_audio_control_gop(kctl)->audio;
+
+	mutex_lock(&aud->init_lock);
+	value->value.integer.value[0] = aud->dac_volume[kctl->private_value];
+	mutex_unlock(&aud->init_lock);
+	return 0;
+}
+
+static int mso9385_dac_volume_put(struct snd_kcontrol *kctl,
+				struct snd_ctl_elem_value *value)
+{
+	struct mso9385_gop *gop = mso9385_audio_control_gop(kctl);
+	struct mso9385_audio *aud = &gop->audio;
+	unsigned int dac = kctl->private_value;
+	long volume = value->value.integer.value[0];
+	int changed;
+
+	if (volume < 0 || volume > 127)
+		return -EINVAL;
+	mutex_lock(&aud->init_lock);
+	changed = volume != aud->dac_volume[dac];
+	if (changed) {
+		aud->dac_volume[dac] = volume;
+		if (aud->dac_enabled[dac])
+			mso9385_audio_dac_apply(gop, dac);
+	}
+	mutex_unlock(&aud->init_lock);
+	return changed;
+}
+
+static int mso9385_dac_route_info(struct snd_kcontrol *kctl,
+				struct snd_ctl_elem_info *info)
+{
+	static const char * const sources[] = { "PCM (CH6)", "DEC0 (CH5)" };
+
+	return snd_ctl_enum_info(info, 1, ARRAY_SIZE(sources), sources);
+}
+
+static int mso9385_dac_route_get(struct snd_kcontrol *kctl,
+			       struct snd_ctl_elem_value *value)
+{
+	struct mso9385_audio *aud = &mso9385_audio_control_gop(kctl)->audio;
+
+	mutex_lock(&aud->init_lock);
+	value->value.enumerated.item[0] = aud->dac_route[kctl->private_value];
+	mutex_unlock(&aud->init_lock);
+	return 0;
+}
+
+static int mso9385_dac_route_put(struct snd_kcontrol *kctl,
+			       struct snd_ctl_elem_value *value)
+{
+	struct mso9385_gop *gop = mso9385_audio_control_gop(kctl);
+	struct mso9385_audio *aud = &gop->audio;
+	unsigned int dac = kctl->private_value;
+	unsigned int route = value->value.enumerated.item[0];
+	int changed;
+
+	if (route > 1)
+		return -EINVAL;
+	mutex_lock(&aud->init_lock);
+	changed = route != aud->dac_route[dac];
+	if (changed) {
+		aud->dac_route[dac] = route;
+		if (aud->dac_enabled[dac])
+			mso9385_audio_dac_apply(gop, dac);
+	}
+	mutex_unlock(&aud->init_lock);
+	return changed;
+}
+
+/* Keep DAC numbering explicit: connector-to-DAC wiring is board-specific. */
+#define MSO9385_DAC_CONTROLS(n) \
+	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, \
+	  .name = "DAC" #n " Playback Switch", .private_value = n, \
+	  .info = snd_ctl_boolean_mono_info, .get = mso9385_dac_switch_get, \
+	  .put = mso9385_dac_switch_put }, \
+	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, \
+	  .name = "DAC" #n " Playback Volume", .private_value = n, \
+	  .info = mso9385_dac_volume_info, .get = mso9385_dac_volume_get, \
+	  .put = mso9385_dac_volume_put }, \
+	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER, \
+	  .name = "DAC" #n " Playback Route", .private_value = n, \
+	  .info = mso9385_dac_route_info, .get = mso9385_dac_route_get, \
+	  .put = mso9385_dac_route_put }
+
+static const struct snd_kcontrol_new mso9385_audio_controls[] = {
+	MSO9385_DAC_CONTROLS(0),
+	MSO9385_DAC_CONTROLS(1),
+	MSO9385_DAC_CONTROLS(2),
+	MSO9385_DAC_CONTROLS(3),
+};
+
+#undef MSO9385_DAC_CONTROLS
+
 static void mso9385_audio_halt_dsp(struct mso9385_gop *gop)
 {
 	if (!gop->aud_mad_base || !gop->aud_clk_base)
@@ -3554,6 +3796,13 @@ static void mso9385_audio_hw_init(struct mso9385_gop *gop)
 		mso9385_aud_write_tbl(gop, mso9385_aud_init_seq,
 				      ARRAY_SIZE(mso9385_aud_init_seq));
 		aud->hw_inited = true;
+		if (aud->lineout_powered) {
+			unsigned int i;
+
+			mso9385_audio_lineout_power(gop, true);
+			for (i = 0; i < ARRAY_SIZE(aud->dac_enabled); i++)
+				mso9385_audio_dac_apply(gop, i);
+		}
 	}
 	if (!aud->dsp_loaded)
 		mso9385_audio_boot_dsp(gop);
@@ -3637,9 +3886,18 @@ static int mso9385_audio_set_rate(struct mso9385_gop *gop, unsigned int rate,
 static void mso9385_audio_set_nonpcm(struct mso9385_gop *gop, bool nonpcm)
 {
 	struct mso9385_audio *aud = &gop->audio;
+	unsigned int i;
 
 	if (!gop->aud_mad_base || !gop->aud_clk_base)
 		return;
+
+	mutex_lock(&aud->init_lock);
+	aud->tx_nonpcm = nonpcm;
+	/* Never render IEC-61937 words on an analog DAC; DEC0 is independent. */
+	for (i = 0; i < ARRAY_SIZE(aud->dac_enabled); i++)
+		if (aud->dac_enabled[i] && !aud->dac_route[i])
+			mso9385_aud_wb(gop, 0x112d01 + 2 * i, 0x80,
+					 nonpcm ? 0x80 : 0);
 
 	if (aud->dsp_dma_area) {
 		u8 *shm = (u8 *)aud->dsp_dma_area + MSO9385_AUD_R2_SHM_OFF;
@@ -3657,6 +3915,7 @@ static void mso9385_audio_set_nonpcm(struct mso9385_gop *gop, bool nonpcm)
 	mso9385_aud_wb(gop, 0x112d8f, BIT(5), nonpcm ? BIT(5) : 0);
 	mso9385_aud_wb(gop, 0x112c48, BIT(7), nonpcm ? BIT(7) : 0);
 	mso9385_aud_wb(gop, 0x112cb1, BIT(2), nonpcm ? BIT(2) : 0);
+	mutex_unlock(&aud->init_lock);
 }
 
 static void mso9385_hdmi_audio_apply_tx(struct mso9385_gop *gop,
@@ -3722,7 +3981,6 @@ static int mso9385_hdmi_audio_prepare(struct drm_connector *connector,
 	aud->tx_channels = hparms->channels;
 	aud->tx_cs0 = hparms->iec.status[0];
 	aud->tx_cs3 = hparms->iec.status[3];
-	aud->tx_nonpcm = nonpcm;
 	aud->tx_active = true;
 
 	mso9385_audio_hw_init(gop);
@@ -3745,7 +4003,6 @@ static void mso9385_hdmi_audio_shutdown(struct drm_connector *connector)
 		return;
 
 	mso9385_audio_set_nonpcm(gop, false);
-	gop->audio.tx_nonpcm = false;
 	gop->audio.tx_active = false;
 	drm_atomic_helper_connector_hdmi_clear_audio_infoframe(connector);
 	riu_update_bits(hdcp, HDMITX_HDCP_CTRL_05,
@@ -3857,7 +4114,6 @@ static int mso9385_audio_pcm_close(struct snd_soc_component *comp,
 
 	WRITE_ONCE(gop->audio.running, false);
 	hrtimer_cancel(&gop->audio.period_timer);
-	gop->audio.tx_nonpcm = false;
 	mso9385_audio_set_nonpcm(gop, false);
 	WRITE_ONCE(gop->audio.substream, NULL);
 	return 0;
@@ -3886,9 +4142,9 @@ static int mso9385_audio_pcm_prepare(struct snd_soc_component *comp,
 		return ret;
 
 	/* Preserve Non-PCM flag set by hdmi_audio_prepare (e.g. S16_LE + AES0=0x06) */
-	if (runtime->format == SNDRV_PCM_FORMAT_IEC958_SUBFRAME_LE)
-		aud->tx_nonpcm = true;
-	mso9385_audio_set_nonpcm(gop, aud->tx_nonpcm);
+	mso9385_audio_set_nonpcm(gop,
+			 runtime->format == SNDRV_PCM_FORMAT_IEC958_SUBFRAME_LE ||
+			 aud->tx_nonpcm);
 
 	hrtimer_cancel(&aud->period_timer);
 
@@ -4077,6 +4333,8 @@ static int mso9385_audio_pcm_new(struct snd_soc_component *comp,
 
 static const struct snd_soc_component_driver mso9385_audio_comp_drv = {
 	.name = "mso9385-hdmi-hwdma",
+	.controls = mso9385_audio_controls,
+	.num_controls = ARRAY_SIZE(mso9385_audio_controls),
 	.open = mso9385_audio_pcm_open,
 	.close = mso9385_audio_pcm_close,
 	.prepare = mso9385_audio_pcm_prepare,
@@ -4158,6 +4416,8 @@ static void mso9385_audio_fini(void *data)
 		platform_device_unregister(aud->card_pdev);
 		aud->card_pdev = NULL;
 	}
+	if (aud->lineout_powered)
+		mso9385_audio_lineout_power(gop, false);
 	mso9385_audio_halt_dsp(gop);
 	if (aud->dsp_dma_area && !aud->dsp_from_rmem) {
 		dma_free_coherent(gop->drm.dev, MSO9385_AUD_DSP_POOL_BYTES,
