@@ -34,6 +34,11 @@
 
 #include <soc/mstar/miu.h>
 
+static bool p010_output = true;
+module_param(p010_output, bool, 0644);
+MODULE_PARM_DESC(p010_output,
+		 "Report P010 as the preferred CAPTURE format for 10-bit EVD streams");
+
 #define VDEC_NAME		"mso9385-vdec"
 #define VDEC_FW_NAME		"mstar/fwVPU.bin"
 
@@ -209,6 +214,28 @@
 #define SHM_VBBU_OFF_FIELD	4016
 #define SHM_NAL_OFF_FIELD	4024
 
+/* HVD_Display_Info fields (offsets from SHM_DISP_INFO_OFF) */
+#define DISP_INFO_COLOUR_PRIM	26
+
+/* HVD/EVD DispQ entry (60 bytes) */
+#define DQ_FLAGS		22	/* u8: scan/field/bit-depth flags */
+#define DQ_LUMA_2BIT		44	/* u32: MIU address of 2-bit luma LSBs */
+#define DQ_CHROMA_2BIT		48	/* u32: MIU address of 2-bit chroma LSBs */
+#define DQ_PITCH_2BIT		52	/* u16: bytes per 2-bit row */
+#define DQ_LUMA_DEPTH		54	/* u8 */
+
+/* DQ_FLAGS / MVD frame flags share the same scan encoding */
+#define VDEC_FLAG_TFF		BIT(0)
+#define VDEC_FLAG_INTERLACED	BIT(2)
+#define VDEC_FLAG_10BIT		BIT(5)
+
+/* MVD DispQ entry: frame scan flags */
+#define MVD_DQ_FLAGS		0x98
+
+/* EVD 10-bit LSB plane: 128x64 pixel tiles, 2 bits/pixel, LSB first */
+#define EVD_2BIT_TILE_W		128
+#define EVD_2BIT_TILE_H		64
+
 #define VBBU_RING_ENTRIES	0xfe	/* 254 entries */
 
 #define VDEC_MIN_WIDTH		64
@@ -306,7 +333,15 @@ static const struct mso9385_vdec_fmt vdec_cap_fmts[] = {
 		.fourcc = V4L2_PIX_FMT_NV12_16L32,
 		.is_output = false,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_P010,
+		.is_output = false,
+	},
 };
+
+#define VDEC_CAP_NV12		0
+#define VDEC_CAP_NV12_16L32	1
+#define VDEC_CAP_P010		2
 
 struct mso9385_vdec_dev {
 	struct device *dev;
@@ -357,6 +392,11 @@ struct mso9385_vdec_ctx {
 	struct v4l2_pix_format_mplane out_pix;
 	struct v4l2_pix_format_mplane cap_pix;
 	struct v4l2_rect compose;
+
+	enum v4l2_field field;
+	u8 bit_depth;
+	bool p010_declined;
+	u32 cap_alloc_size;	/* CAPTURE plane size negotiated at REQBUFS */
 
 	bool hw_started;
 	bool src_parsed;
@@ -1643,26 +1683,98 @@ static void untile_nv12_32x16(const u8 *src_y, const u8 *src_uv,
  * Stateful Decode Worker (Feed ES -> VBBU & Harvest DispQ -> CAPTURE)
  * -------------------------------------------------------------------------- */
 
+static void vdec_cap_geometry(u32 fourcc, u32 width, u32 height,
+			      u32 *bpl, u32 *sizeimage)
+{
+	u32 align_w = fourcc == V4L2_PIX_FMT_NV12_16L32 ? 16 : 32;
+	u32 align_h = fourcc == V4L2_PIX_FMT_NV12_16L32 ? 32 : 2;
+	u32 cpp = fourcc == V4L2_PIX_FMT_P010 ? 2 : 1;
+
+	*bpl = ALIGN(width, align_w) * cpp;
+	*sizeimage = *bpl * ALIGN(height, align_h) * 3 / 2;
+}
+
+/* Colorimetry: firmware exposes VUI colour_primaries only; derive the rest. */
+static void vdec_fill_colorimetry(struct v4l2_pix_format_mplane *pix,
+				  u8 primaries, u32 height)
+{
+	switch (primaries) {
+	case 1:
+		pix->colorspace = V4L2_COLORSPACE_REC709;
+		break;
+	case 5:
+	case 6:
+		pix->colorspace = V4L2_COLORSPACE_SMPTE170M;
+		break;
+	case 9:
+		pix->colorspace = V4L2_COLORSPACE_BT2020;
+		break;
+	default:
+		pix->colorspace = height >= 720 ? V4L2_COLORSPACE_REC709 :
+						  V4L2_COLORSPACE_SMPTE170M;
+		break;
+	}
+	pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
+	pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+	pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
+}
+
+static enum v4l2_field vdec_flags_to_field(u8 flags)
+{
+	if (!(flags & VDEC_FLAG_INTERLACED))
+		return V4L2_FIELD_NONE;
+	return flags & VDEC_FLAG_TFF ? V4L2_FIELD_INTERLACED_TB :
+				       V4L2_FIELD_INTERLACED_BT;
+}
+
 static void vdec_update_cap_fmt(struct mso9385_vdec_ctx *ctx,
 				u32 width, u32 height)
 {
-	u32 align_w = ctx->cap_fmt->fourcc == V4L2_PIX_FMT_NV12_16L32 ? 16 : 32;
-	u32 align_h = ctx->cap_fmt->fourcc == V4L2_PIX_FMT_NV12_16L32 ? 32 : 2;
-	u32 stride = ALIGN(width, align_w);
-	u32 coded_h = ALIGN(height, align_h);
+	u32 bpl, size;
 
+	vdec_cap_geometry(ctx->cap_fmt->fourcc, width, height, &bpl, &size);
 	ctx->cap_pix.width = width;
 	ctx->cap_pix.height = height;
 	ctx->cap_pix.pixelformat = ctx->cap_fmt->fourcc;
-	ctx->cap_pix.field = V4L2_FIELD_NONE;
+	ctx->cap_pix.field = ctx->field;
 	ctx->cap_pix.num_planes = 1;
-	ctx->cap_pix.plane_fmt[0].bytesperline = stride;
-	ctx->cap_pix.plane_fmt[0].sizeimage = stride * coded_h * 3 / 2;
+	ctx->cap_pix.plane_fmt[0].bytesperline = bpl;
+	ctx->cap_pix.plane_fmt[0].sizeimage = size;
 
 	ctx->compose.left = 0;
 	ctx->compose.top = 0;
 	ctx->compose.width = width;
 	ctx->compose.height = height;
+}
+
+/*
+ * Merge EVD 8-bit MSB tiles (32x16) with the 2-bit LSB plane (128x64 tiles,
+ * 32 bytes per tile row, pixel n at bits [2n+1:2n]) into linear P010.
+ */
+static void evd_untile_p010_plane(const u8 *src8, const u8 *src2, u16 *dst,
+				  u32 width, u32 rows, u32 pitch, u32 pitch2,
+				  u32 dst_stride)
+{
+	u32 y, x, i;
+
+	for (y = 0; y < rows; y++) {
+		const u8 *row8 = src8 + (size_t)(y / 16) * pitch * 16 + (y % 16) * 32;
+		const u8 *row2 = src2 + (size_t)(y / EVD_2BIT_TILE_H) * pitch2 * EVD_2BIT_TILE_H +
+				 (y % EVD_2BIT_TILE_H) * (EVD_2BIT_TILE_W / 4);
+		u16 *out = (u16 *)((u8 *)dst + (size_t)y * dst_stride);
+
+		for (x = 0; x < width; x += 4) {
+			const u8 *p8 = row8 + (size_t)(x / 32) * 512 + (x % 32);
+			u8 lsb = row2[(size_t)(x / EVD_2BIT_TILE_W) *
+				      (EVD_2BIT_TILE_W / 4 * EVD_2BIT_TILE_H) +
+				      (x % EVD_2BIT_TILE_W) / 4];
+			u32 n = min(4U, width - x);
+
+			for (i = 0; i < n; i++)
+				out[x + i] = (((u16)p8[i] << 2) |
+					      ((lsb >> (2 * i)) & 3)) << 6;
+		}
+	}
 }
 
 static bool vdec_es_space_available(struct mso9385_vdec_ctx *ctx,
@@ -1991,6 +2103,7 @@ static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
 	while (budget-- > 0) {
 		u32 rd, wr, luma_miu, chroma_miu, id_l, id_h;
 		u16 pitch, raw_w, width, height, frm_idx;
+		enum v4l2_field field;
 		u32 dst_stride, dst_size, need_size;
 		struct vb2_v4l2_buffer *dst_vbuf;
 		u8 *e, *dst_va;
@@ -2010,6 +2123,7 @@ static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
 		raw_w = READ_ONCE(*(u16 *)(e + 0x8e));
 		height = READ_ONCE(*(u16 *)(e + 0x90));
 		frm_idx = READ_ONCE(*(u16 *)(e + 0x94));
+		field = vdec_flags_to_field(READ_ONCE(e[MVD_DQ_FLAGS]));
 		width = ALIGN(raw_w, 16);
 
 		if (!raw_w || !height || width > VDEC_MAX_WIDTH ||
@@ -2035,6 +2149,9 @@ static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
 			};
 
 			ctx->src_parsed = true;
+			ctx->field = field;
+			ctx->cap_pix.field = field;
+			vdec_fill_colorimetry(&ctx->cap_pix, 0, height);
 			ctx->compose.left = 0;
 			ctx->compose.top = 0;
 			ctx->compose.width = raw_w;
@@ -2115,7 +2232,7 @@ static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
 
 		dst_vbuf->vb2_buf.timestamp = ((u64)id_h << 32) | id_l;
 		dst_vbuf->sequence = ctx->cap_seq++;
-		dst_vbuf->field = V4L2_FIELD_NONE;
+		dst_vbuf->field = field;
 		vb2_set_plane_payload(&dst_vbuf->vb2_buf, 0, need_size);
 		v4l2_m2m_buf_done(dst_vbuf, VB2_BUF_STATE_DONE);
 
@@ -2140,11 +2257,16 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 		u8 *f = shm + SHM_DISPQ_BASE_OFF +
 			ctx->dispq_rd * SHM_DISPQ_ENTRY_SZ;
 		u32 fstatus, luma_miu, chroma_miu, vid, id_l, id_h;
-		u16 pitch, width, height;
+		u32 luma2_miu = 0, chroma2_miu = 0;
+		u16 pitch, pitch2 = 0, width, height;
 		u32 disp_w, disp_h;
+		const struct mso9385_vdec_fmt *want_fmt;
+		enum v4l2_field field;
+		u8 flags, depth;
 		struct vb2_v4l2_buffer *dst_vbuf;
 		u8 *dst_va;
 		u32 dst_stride, dst_size, need_size;
+		enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
 
 		rmb();
 		fstatus = READ_ONCE(*(u32 *)(f + 36));
@@ -2159,6 +2281,22 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 		width = READ_ONCE(*(u16 *)(f + 32));
 		height = READ_ONCE(*(u16 *)(f + 34));
 		vid = READ_ONCE(*(u32 *)(f + 40));
+		flags = READ_ONCE(f[DQ_FLAGS]);
+		field = vdec_flags_to_field(flags);
+		depth = 8;
+		if (ctx->out_fmt->is_evd &&
+		    ((flags & VDEC_FLAG_10BIT) || READ_ONCE(f[DQ_LUMA_DEPTH]) > 8)) {
+			depth = 10;
+			luma2_miu = READ_ONCE(*(u32 *)(f + DQ_LUMA_2BIT));
+			chroma2_miu = READ_ONCE(*(u32 *)(f + DQ_CHROMA_2BIT));
+			pitch2 = READ_ONCE(*(u16 *)(f + DQ_PITCH_2BIT));
+		}
+		want_fmt = ctx->cap_fmt;
+		if (depth == 10 && p010_output && !ctx->p010_declined &&
+		    want_fmt->fourcc == V4L2_PIX_FMT_NV12)
+			want_fmt = &vdec_cap_fmts[VDEC_CAP_P010];
+		else if (depth == 8 && want_fmt->fourcc == V4L2_PIX_FMT_P010)
+			want_fmt = &vdec_cap_fmts[VDEC_CAP_NV12];
 
 		/* Read display crop if firmware populated HVD_Disp_Info */
 		disp_w = width;
@@ -2191,13 +2329,15 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 			continue;
 		}
 
-		/* Handle initial resolution detection / dynamic resolution change */
+		/* Handle initial detection / dynamic resolution or depth change */
 		if (!ctx->src_parsed ||
 		    ctx->cap_pix.width != width ||
-		    ctx->cap_pix.height != height) {
+		    ctx->cap_pix.height != height ||
+		    ctx->bit_depth != depth || want_fmt != ctx->cap_fmt) {
 			bool size_changed =
 				(ctx->cap_pix.width != width ||
-				 ctx->cap_pix.height != height);
+				 ctx->cap_pix.height != height ||
+				 want_fmt != ctx->cap_fmt);
 			struct v4l2_event ev = {
 				.type = V4L2_EVENT_SOURCE_CHANGE,
 				.u.src_change.changes =
@@ -2205,6 +2345,13 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 			};
 
 			ctx->src_parsed = true;
+			ctx->bit_depth = depth;
+			ctx->cap_fmt = want_fmt;
+			ctx->field = field;
+			ctx->cap_pix.field = field;
+			vdec_fill_colorimetry(&ctx->cap_pix,
+					      READ_ONCE(shm[SHM_DISP_INFO_OFF + DISP_INFO_COLOUR_PRIM]),
+					      height);
 			ctx->compose.left = 0;
 			ctx->compose.top = 0;
 			ctx->compose.width = disp_w;
@@ -2261,6 +2408,28 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 						memcpy(dst_va + y_need, src_uv, uv_need);
 						need_size = y_need + uv_need;
 					}
+				} else if (ctx->cap_fmt->fourcc == V4L2_PIX_FMT_P010) {
+					u64 y2_need = (u64)pitch2 * ALIGN(height, EVD_2BIT_TILE_H);
+					u64 uv2_need = (u64)pitch2 * ALIGN(height / 2, EVD_2BIT_TILE_H);
+
+					if (depth != 10 || pitch < ALIGN(width, 32) ||
+					    pitch2 < ALIGN(width, EVD_2BIT_TILE_W) / 4 ||
+					    luma2_miu < d->fb_miu || chroma2_miu < d->fb_miu ||
+					    (u64)(luma2_miu - d->fw_miu) + y2_need > d->pool_size ||
+					    (u64)(chroma2_miu - d->fw_miu) + uv2_need > d->pool_size) {
+						state = VB2_BUF_STATE_ERROR;
+					} else {
+						const u8 *y2 = (const u8 *)d->pool_va + (luma2_miu - d->fw_miu);
+						const u8 *uv2 = (const u8 *)d->pool_va + (chroma2_miu - d->fw_miu);
+
+						evd_untile_p010_plane(src_y, y2, (u16 *)dst_va,
+								      width, height, pitch, pitch2,
+								      dst_stride);
+						evd_untile_p010_plane(src_uv, uv2,
+								      (u16 *)(dst_va + (size_t)dst_stride * height),
+								      width, height / 2, pitch, pitch2,
+								      dst_stride);
+					}
 				} else if (ctx->out_fmt->is_evd) {
 					untile_nv12_32x16(src_y, src_uv,
 							  dst_va,
@@ -2278,6 +2447,7 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 				dev_warn_ratelimited(d->dev,
 						     "DPB frame out of bounds: luma=%#x chroma=%#x pitch=%u %ux%u\n",
 						     luma_miu, chroma_miu, pitch, width, height);
+				state = VB2_BUF_STATE_ERROR;
 			}
 		}
 
@@ -2297,9 +2467,10 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 
 		dst_vbuf->vb2_buf.timestamp = ((u64)id_h << 32) | id_l;
 		dst_vbuf->sequence = ctx->cap_seq++;
-		dst_vbuf->field = V4L2_FIELD_NONE;
-		vb2_set_plane_payload(&dst_vbuf->vb2_buf, 0, need_size);
-		v4l2_m2m_buf_done(dst_vbuf, VB2_BUF_STATE_DONE);
+		dst_vbuf->field = field;
+		vb2_set_plane_payload(&dst_vbuf->vb2_buf, 0,
+				      state == VB2_BUF_STATE_DONE ? need_size : 0);
+		v4l2_m2m_buf_done(dst_vbuf, state);
 
 		harvested = true;
 		ctx->idle_polls = 0;
@@ -2444,11 +2615,12 @@ static int vdec_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 	if (*nplanes) {
 		if (*nplanes != 1 || sizes[0] < pix->plane_fmt[0].sizeimage)
 			return -EINVAL;
-		return 0;
+	} else {
+		*nplanes = 1;
+		sizes[0] = pix->plane_fmt[0].sizeimage;
 	}
-
-	*nplanes = 1;
-	sizes[0] = pix->plane_fmt[0].sizeimage;
+	if (!V4L2_TYPE_IS_OUTPUT(vq->type))
+		ctx->cap_alloc_size = sizes[0];
 	return 0;
 }
 
@@ -2459,11 +2631,21 @@ static int vdec_buf_prepare(struct vb2_buffer *vb)
 		V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
 		&ctx->out_pix : &ctx->cap_pix;
 
+	/*
+	 * The decoder may switch the CAPTURE format (resolution or bit depth)
+	 * before the client reacts to SOURCE_CHANGE; validate CAPTURE buffers
+	 * against the size negotiated at REQBUFS. The harvest path withholds
+	 * frames that do not fit until the client reallocates.
+	 */
+	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type)) {
+		if (vb2_plane_size(vb, 0) < ctx->cap_alloc_size)
+			return -EINVAL;
+		vb2_set_plane_payload(vb, 0, vb2_plane_size(vb, 0));
+		return 0;
+	}
+
 	if (vb2_plane_size(vb, 0) < pix->plane_fmt[0].sizeimage)
 		return -EINVAL;
-
-	if (!V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
-		vb2_set_plane_payload(vb, 0, pix->plane_fmt[0].sizeimage);
 
 	return 0;
 }
@@ -2507,6 +2689,9 @@ static int vdec_start_streaming(struct vb2_queue *vq, unsigned int count)
 		ctx->eos_sent = false;
 		ctx->src_parsed = false;
 		ctx->drc_pending = false;
+		ctx->bit_depth = 8;
+		ctx->field = V4L2_FIELD_NONE;
+		ctx->p010_declined = false;
 
 		if (!ctx->hw_started) {
 			mutex_lock(&d->hw_mutex);
@@ -2635,8 +2820,10 @@ static const struct mso9385_vdec_fmt *vdec_find_cap_fmt(
 	struct mso9385_vdec_ctx *ctx, u32 fourcc)
 {
 	if (fourcc == V4L2_PIX_FMT_NV12_16L32 && !ctx->out_fmt->is_evd)
-		return &vdec_cap_fmts[1];
-	return &vdec_cap_fmts[0];
+		return &vdec_cap_fmts[VDEC_CAP_NV12_16L32];
+	if (fourcc == V4L2_PIX_FMT_P010 && ctx->out_fmt->is_evd)
+		return &vdec_cap_fmts[VDEC_CAP_P010];
+	return &vdec_cap_fmts[VDEC_CAP_NV12];
 }
 
 static int vdec_querycap(struct file *file, void *priv,
@@ -2658,6 +2845,9 @@ static int vdec_enum_fmt_out(struct file *file, void *priv,
 	f->pixelformat = vdec_out_fmts[f->index].fourcc;
 	f->flags = V4L2_FMT_FLAG_COMPRESSED |
 		   V4L2_FMT_FLAG_DYN_RESOLUTION;
+	/* Supply the format description on kernels predating AVS1 in the core. */
+	if (f->pixelformat == V4L2_PIX_FMT_AVS)
+		strscpy(f->description, "AVS / AVS+ Annex-B Access Units");
 	return 0;
 }
 
@@ -2665,11 +2855,17 @@ static int vdec_enum_fmt_cap(struct file *file, void *priv,
 			     struct v4l2_fmtdesc *f)
 {
 	struct mso9385_vdec_ctx *ctx = file_to_ctx(file);
-	unsigned int max_fmts = ctx->out_fmt->is_evd ? 1 : ARRAY_SIZE(vdec_cap_fmts);
+	static const u8 evd_fmts[] = { VDEC_CAP_NV12, VDEC_CAP_P010 };
+	static const u8 hvd_fmts[] = { VDEC_CAP_NV12, VDEC_CAP_NV12_16L32 };
+	const u8 *list = ctx->out_fmt->is_evd ? evd_fmts : hvd_fmts;
 
-	if (f->index >= max_fmts)
+	if (f->index >= 2)
 		return -EINVAL;
-	f->pixelformat = vdec_cap_fmts[f->index].fourcc;
+	/* Offer P010 first once a 10-bit stream has been detected. */
+	if (ctx->out_fmt->is_evd && ctx->bit_depth == 10 && p010_output)
+		f->pixelformat = vdec_cap_fmts[list[1 - f->index]].fourcc;
+	else
+		f->pixelformat = vdec_cap_fmts[list[f->index]].fourcc;
 	return 0;
 }
 
@@ -2702,9 +2898,7 @@ static void vdec_fill_out_pix(struct v4l2_pix_format_mplane *pix, u32 fourcc)
 
 static void vdec_fill_cap_pix(struct v4l2_pix_format_mplane *pix, u32 fourcc)
 {
-	u32 align_w = (fourcc == V4L2_PIX_FMT_NV12_16L32) ? 16 : 32;
-	u32 align_h = (fourcc == V4L2_PIX_FMT_NV12_16L32) ? 32 : 2;
-	u32 stride, coded_h;
+	u32 bpl, size;
 
 	pix->pixelformat = fourcc;
 	pix->width = clamp_t(u32, pix->width ? pix->width : VDEC_DEF_WIDTH,
@@ -2713,13 +2907,25 @@ static void vdec_fill_cap_pix(struct v4l2_pix_format_mplane *pix, u32 fourcc)
 			      VDEC_MIN_HEIGHT, VDEC_MAX_HEIGHT);
 	pix->width = ALIGN(pix->width, 2);
 	pix->height = ALIGN(pix->height, 2);
-	stride = ALIGN(pix->width, align_w);
-	coded_h = ALIGN(pix->height, align_h);
+	vdec_cap_geometry(fourcc, pix->width, pix->height, &bpl, &size);
 
 	pix->field = V4L2_FIELD_NONE;
 	pix->num_planes = 1;
-	pix->plane_fmt[0].bytesperline = stride;
-	pix->plane_fmt[0].sizeimage = stride * coded_h * 3 / 2;
+	pix->plane_fmt[0].bytesperline = bpl;
+	pix->plane_fmt[0].sizeimage = size;
+}
+
+/* Once the stream is parsed, report decoder-detected field and colorimetry. */
+static void vdec_apply_stream_info(struct mso9385_vdec_ctx *ctx,
+				   struct v4l2_pix_format_mplane *pix)
+{
+	if (!ctx->src_parsed)
+		return;
+	pix->field = ctx->field;
+	pix->colorspace = ctx->cap_pix.colorspace;
+	pix->ycbcr_enc = ctx->cap_pix.ycbcr_enc;
+	pix->quantization = ctx->cap_pix.quantization;
+	pix->xfer_func = ctx->cap_pix.xfer_func;
 }
 
 static int vdec_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
@@ -2738,6 +2944,7 @@ static int vdec_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f
 		vdec_find_cap_fmt(ctx, f->fmt.pix_mp.pixelformat);
 
 	vdec_fill_cap_pix(&f->fmt.pix_mp, fmt->fourcc);
+	vdec_apply_stream_info(ctx, &f->fmt.pix_mp);
 	return 0;
 }
 
@@ -2774,7 +2981,11 @@ static int vdec_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 		return -EBUSY;
 
 	ctx->cap_fmt = vdec_find_cap_fmt(ctx, f->fmt.pix_mp.pixelformat);
+	/* Client explicitly asked for 8-bit output of a 10-bit stream. */
+	if (ctx->src_parsed && ctx->bit_depth == 10)
+		ctx->p010_declined = ctx->cap_fmt->fourcc != V4L2_PIX_FMT_P010;
 	vdec_fill_cap_pix(&f->fmt.pix_mp, ctx->cap_fmt->fourcc);
+	vdec_apply_stream_info(ctx, &f->fmt.pix_mp);
 	ctx->cap_pix = f->fmt.pix_mp;
 	if (!ctx->src_parsed) {
 		ctx->compose.left = 0;
@@ -2933,6 +3144,8 @@ static int vdec_open(struct file *file)
 	ctx->cap_fmt = &vdec_cap_fmts[0];
 	vdec_fill_out_pix(&ctx->out_pix, ctx->out_fmt->fourcc);
 	vdec_fill_cap_pix(&ctx->cap_pix, ctx->cap_fmt->fourcc);
+	vdec_fill_colorimetry(&ctx->cap_pix, 0, ctx->cap_pix.height);
+	ctx->field = V4L2_FIELD_NONE;
 	ctx->compose.width = ctx->cap_pix.width;
 	ctx->compose.height = ctx->cap_pix.height;
 
