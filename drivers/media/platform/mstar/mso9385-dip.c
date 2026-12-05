@@ -27,6 +27,8 @@
 #define DIP_NAME		"mso9385-dip"
 #define DIP_MAX_WIDTH		1920
 #define DIP_MAX_HEIGHT		1088
+#define DIP_MAX_READ_WIDTH	3840U
+#define DIP_MAX_READ_HEIGHT	2160U
 #define DIP_BURST		32
 #define DIP_TIMEOUT_MS		150
 #define DIP_POLL_US		100
@@ -37,6 +39,7 @@
 #define DIP_VSD_RATIO		0x3410
 #define DIP_VSD_MODE		0x3416
 #define DIP_HVSP_CTRL		0x3460
+#define DIP_422_CBCR_SWAP	BIT(3)
 #define DIP_R2Y_CTRL		0x3462
 #define DIP_AVERAGE_CTRL	0x34a0
 #define DIP_CAPTURE_CTRL	0x34c0
@@ -69,6 +72,8 @@
 #define DIPR_IRQ_CLEAR		0x3672
 #define DIPR_IRQ_STATUS		0x3674
 #define DIP_FORMAT_EXT		0x3616
+#define DIPW_HFLIP		BIT(9)
+#define DIPW_VFLIP		BIT(10)
 #define DIPW_MODE		0x3618
 #define DIPW_Y_BASE		0x3620
 #define DIPR_FIFO_MODE		0x362e
@@ -102,6 +107,10 @@
 #define DIPR_START		BIT(14)
 #define DIPW_STOP		GENMASK(10, 8)
 #define DIPW_STOPPED		BIT(10)
+
+#define DIP_MIRROR_H		BIT(0)
+#define DIP_MIRROR_V		BIT(1)
+#define DIP_MIRROR_180		(DIP_MIRROR_H | DIP_MIRROR_V)
 
 /* CLKGEN0 resource starts at 0x1f201750 with the write clock in its high byte. */
 #define DIPW_CLK		0x01
@@ -245,7 +254,7 @@ struct dip_di_mask {
 
 static const struct dip_di_mask dip_di_restore_masks[] = {
 	DIP_DI_PAIR(DIP_HSD_RATIO), DIP_DI_PAIR(DIP_VSD_RATIO),
-	{ DIP_HVSP_CTRL, BIT(5) | BIT(0) }, { DIP_R2Y_CTRL, BIT(0) },
+	{ DIP_HVSP_CTRL, BIT(5) | DIP_422_CBCR_SWAP | BIT(0) }, { DIP_R2Y_CTRL, BIT(0) },
 	{ DIP_AVERAGE_CTRL, BIT(15) }, { DIP_VSD_MODE, BIT(12) },
 	DIP_DI_WORD(DIP_CAPTURE_HDELAY), DIP_DI_WORD(DIP_CAPTURE_VDELAY),
 	DIP_DI_WORD(DIP_CAPTURE_HSTART), DIP_DI_WORD(DIP_CAPTURE_HEND),
@@ -404,10 +413,24 @@ struct dip_ctx {
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_pix_format out;
 	struct v4l2_pix_format cap;
+	struct v4l2_rect crop;
+	dma_addr_t mirror_dma;
+	void *mirror_buf;
 	unsigned int sequence;
 	bool dnr;
+	bool hflip;
+	bool vflip;
+	bool rotate_180;
 	bool aborting;
 };
+
+static unsigned int dip_mirror(const struct dip_ctx *ctx)
+{
+	unsigned int mirror = (ctx->hflip ? DIP_MIRROR_H : 0) |
+			      (ctx->vflip ? DIP_MIRROR_V : 0);
+
+	return ctx->rotate_180 ? mirror ^ DIP_MIRROR_180 : mirror;
+}
 
 static struct dip_ctx *dip_file_ctx(struct file *file)
 {
@@ -479,22 +502,27 @@ static void dip_capture_colorimetry(struct v4l2_pix_format *dst,
 static void dip_try_format(struct v4l2_pix_format *p, bool capture)
 {
 	const struct dip_format *f = dip_find_format(p->pixelformat);
+	bool wide = !capture && f->fourcc == V4L2_PIX_FMT_YUYV;
+	unsigned int max_width = wide ? DIP_MAX_READ_WIDTH : DIP_MAX_WIDTH;
+	unsigned int max_height = wide ? DIP_MAX_READ_HEIGHT : DIP_MAX_HEIGHT;
 	unsigned int height_align = f->cpp == 1 ? 64 : 1;
 	bool extended = p->priv == V4L2_PIX_FMT_PRIV_MAGIC;
 	bool rgb = f->cpp == 4;
-	bool alternate = !capture && f->fourcc == V4L2_PIX_FMT_YUYV &&
+	bool alternate = !capture && (f->fourcc == V4L2_PIX_FMT_YUYV ||
+				      f->fourcc == V4L2_PIX_FMT_NV12_16L32) &&
 			 p->field == V4L2_FIELD_ALTERNATE;
 
 	p->pixelformat = f->fourcc;
 	if (alternate) {
 		p->width = DIP_DI_WIDTH;
-		p->height = round_down(clamp_t(u32, p->height, 16U, DIP_DI_MAX_HEIGHT / 2), 2);
+		p->height = round_down(clamp_t(u32, p->height, max(16U, height_align),
+					      DIP_DI_MAX_HEIGHT / 2), max(2U, height_align));
 		p->field = V4L2_FIELD_ALTERNATE;
 	} else {
-		p->width = round_down(clamp_t(u32, p->width, f->min_width, DIP_MAX_WIDTH),
+		p->width = round_down(clamp_t(u32, p->width, f->min_width, max_width),
 				      DIP_BURST);
 		p->height = round_down(clamp_t(u32, p->height, max(16U, height_align),
-					      DIP_MAX_HEIGHT), height_align);
+					      max_height), height_align);
 		p->field = V4L2_FIELD_NONE;
 	}
 	p->bytesperline = p->width * f->cpp;
@@ -605,28 +633,30 @@ static void dip_hvsp_axis(struct dip_dev *dip, unsigned int step_reg,
 	writew(filter, dip->hvsp + (coeff_reg + 2) * 2);
 }
 
-static void dip_hvsp(struct dip_dev *dip, const struct v4l2_pix_format *src,
+static void dip_hvsp(struct dip_dev *dip, unsigned int width, unsigned int height,
 		     const struct v4l2_pix_format *dst)
 {
 	writew(0, dip->hvsp + HVSP_MODE * 2);
 	writew(BIT(7), dip->hvsp + HVSP_PATH * 2);
-	dip_hvsp_axis(dip, HVSP_H_STEP, HVSP_H_PHASE, HVSP_H_COEFF, src->width, dst->width);
-	dip_hvsp_axis(dip, HVSP_V_STEP, HVSP_V_PHASE, HVSP_V_COEFF, src->height, dst->height);
+	dip_hvsp_axis(dip, HVSP_H_STEP, HVSP_H_PHASE, HVSP_H_COEFF, width, dst->width);
+	dip_hvsp_axis(dip, HVSP_V_STEP, HVSP_V_PHASE, HVSP_V_COEFF, height, dst->height);
 	/* Use hardware bilinear scaling; polyphase SRAM is uninitialized on cold boot. */
 	writew(0, dip->hvsp + HVSP_FILTER * 2);
 	writew(0, dip->hvsp + HVSP_FILTER_ENABLE * 2);
-	writew(src->width, dip->hvsp + HVSP_SRC_WIDTH * 2);
-	writew(src->height, dip->hvsp + HVSP_SRC_HEIGHT * 2);
+	writew(width, dip->hvsp + HVSP_SRC_WIDTH * 2);
+	writew(height, dip->hvsp + HVSP_SRC_HEIGHT * 2);
 	writew(dst->width, dip->hvsp + HVSP_DST_WIDTH * 2);
 	writew(dst->height, dip->hvsp + HVSP_DST_HEIGHT * 2);
 }
 
-static void dip_program(struct dip_ctx *ctx, u32 src, u32 dst)
+static void dip_program(struct dip_dev *dip, const struct v4l2_pix_format *s,
+			const struct v4l2_pix_format *d, const struct v4l2_rect *crop,
+			u32 src, u32 dst, unsigned int mirror)
 {
-	const struct v4l2_pix_format *s = &ctx->out, *d = &ctx->cap;
 	const struct dip_format *sf = dip_find_format(s->pixelformat);
 	const struct dip_format *df = dip_find_format(d->pixelformat);
-	struct dip_dev *dip = ctx->dip;
+	unsigned int scale_width = min_t(unsigned int, crop->width, DIP_MAX_WIDTH);
+	u32 hsd = 0;
 	u32 s_y = s->bytesperline * s->height, d_y = d->bytesperline * d->height;
 	bool s_420 = sf->cpp == 1, d_420 = df->cpp == 1;
 	bool y2r = sf->cpp != 4 && df->cpp == 4;
@@ -646,6 +676,14 @@ static void dip_program(struct dip_ctx *ctx, u32 src, u32 dst)
 			;
 		read_burst--;
 	}
+	if (s->width > DIP_MAX_WIDTH) {
+		requests = s->bytesperline / DIP_BURST;
+		for (read_burst = 60; requests % read_burst; read_burst--)
+			;
+		read_burst--;
+	}
+	if (crop->width > scale_width)
+		hsd = BIT(31) | (((scale_width << HVSP_STEP_SHIFT) / crop->width) + 1);
 	if (d->width <= DIP_BURST * 16) {
 		requests = d->bytesperline / DIP_BURST;
 		while (requests % write_req)
@@ -662,29 +700,34 @@ static void dip_program(struct dip_ctx *ctx, u32 src, u32 dst)
 	dip_write(dip, DIPW_ENABLE, DIPW_STOPPED | (df->cpp == 4 ? 0xff : 0));
 	dip_write(dip, DIPW_FRAME_CTRL, BIT(11));
 	dip_update(dip, DIPW_FEATURES, BIT(4), BIT(4));
-	dip_update(dip, DIP_FORMAT_EXT, GENMASK(14, 12) | BIT(10) | BIT(9), 0);
+	dip_update(dip, DIP_FORMAT_EXT, GENMASK(14, 12) | DIPW_VFLIP | DIPW_HFLIP,
+		   (mirror == DIP_MIRROR_V ? DIPW_VFLIP : 0) |
+		   (mirror == DIP_MIRROR_H ? DIPW_HFLIP : 0));
 	dip_update(dip, DIPW_MODE, BIT(14) | BIT(10) | BIT(6),
 		   BIT(10) | (s_420 ? BIT(6) : 0));
 
 	/* The capture window is one-based. DIPR feeds the dedicated scaler. */
-	dip_write32(dip, DIP_HSD_RATIO, 0);
+	dip_write32(dip, DIP_HSD_RATIO, hsd);
 	dip_write32(dip, DIP_VSD_RATIO,
-		    s->width != d->width || s->height != d->height ? BIT(20) : 0);
-	dip_update(dip, DIP_HVSP_CTRL, BIT(5) | BIT(0),
-		   BIT(0) | (df->cpp != 4 ? BIT(5) : 0));
+		    scale_width != d->width || crop->height != d->height ? BIT(20) : 0);
+	/* Horizontal-only reversal swaps Cb and Cr in each packed pair. */
+	dip_update(dip, DIP_HVSP_CTRL, BIT(5) | DIP_422_CBCR_SWAP | BIT(0),
+		   BIT(0) | (df->cpp != 4 ? BIT(5) : 0) |
+		   (mirror == DIP_MIRROR_H && df->fourcc == V4L2_PIX_FMT_YUYV ?
+		    DIP_422_CBCR_SWAP : 0));
 	dip_update(dip, DIP_R2Y_CTRL, BIT(0), r2y ? BIT(0) : 0);
 	dip_update(dip, DIP_AVERAGE_CTRL, BIT(15), 0);
 	dip_update(dip, DIP_VSD_MODE, BIT(12), df->cpp != 4 ? BIT(12) : 0);
 	dip_write(dip, DIP_CAPTURE_VDELAY, 0);
 	dip_write(dip, DIP_CAPTURE_HDELAY, 0);
 	dip_update(dip, DIP_CAPTURE_CTRL, 3, 3);
-	dip_write(dip, DIP_CAPTURE_HSTART, 1);
-	dip_write(dip, DIP_CAPTURE_HEND, s->width);
-	dip_write(dip, DIP_CAPTURE_VSTART, 1);
-	dip_write(dip, DIP_CAPTURE_VEND, s->height);
+	dip_write(dip, DIP_CAPTURE_HSTART, crop->left + 1);
+	dip_write(dip, DIP_CAPTURE_HEND, crop->left + crop->width);
+	dip_write(dip, DIP_CAPTURE_VSTART, crop->top + 1);
+	dip_write(dip, DIP_CAPTURE_VEND, crop->top + crop->height);
 	dip_update(dip, DIP_CAPTURE_FIELD, DIP_DI_CAP_ROUTE, 0);
-	dip_update(dip, DIP_CAPTURE_HEIGHT, GENMASK(12, 0), s->height);
-	dip_hvsp(dip, s, d);
+	dip_update(dip, DIP_CAPTURE_HEIGHT, GENMASK(12, 0), crop->height);
+	dip_hvsp(dip, scale_width, crop->height, d);
 
 	/* MIU0 addresses are in 32-byte bursts; pitch is in pixels. */
 	dip_update(dip, DIP_INPUT_CSC, GENMASK(1, 0), 0);
@@ -726,7 +769,9 @@ static void dip_program(struct dip_ctx *ctx, u32 src, u32 dst)
 	dip_update(dip, DIP_INPUT_WIDTH, BIT(15), BIT(15));
 }
 
-static int dip_run(struct dip_ctx *ctx, dma_addr_t src, dma_addr_t dst)
+static int dip_run(struct dip_ctx *ctx, const struct v4l2_pix_format *src_fmt,
+		   const struct v4l2_rect *crop, dma_addr_t src, dma_addr_t dst,
+		   unsigned int mirror)
 {
 	struct dip_dev *dip = ctx->dip;
 	struct dip_clocks saved;
@@ -736,7 +781,7 @@ static int dip_run(struct dip_ctx *ctx, dma_addr_t src, dma_addr_t dst)
 	dip_start_clocks(dip, &saved);
 	dip_disarm(dip);
 	dip_reset(dip);
-	dip_program(ctx, src, dst);
+	dip_program(dip, src_fmt, &ctx->cap, crop, src, dst, mirror);
 	/* Poll fresh completion status from both DMA clients. */
 	dip_ack(dip, DIP_IRQ_CLEAR, DIP_IRQ_BITS);
 	dip_ack(dip, DIPR_IRQ_CLEAR, DIP_IRQ_BITS);
@@ -887,7 +932,8 @@ static u32 dip_di_prime_addr(const struct dip_di_state *di, unsigned int slot)
 }
 
 static void dip_di_program_io(struct dip_dev *dip, bool prime, enum dip_di_mode mode,
-			      u16 frame_h, bool bottom, dma_addr_t src_dma, dma_addr_t dst_dma)
+			      u16 frame_h, bool bottom, bool tiled, dma_addr_t src_dma,
+			      dma_addr_t dst_dma)
 {
 	struct dip_di_state *di = &dip->di;
 	u16 w = prime ? DIP_DI_PRIME_PITCH : DIP_DI_WIDTH;
@@ -896,7 +942,7 @@ static void dip_di_program_io(struct dip_dev *dip, bool prime, enum dip_di_mode 
 	u16 parity = !prime && bottom ? BIT(7) : 0;
 	u32 src = prime ? dip_di_prime_addr(di, 0) : src_dma;
 	u32 dst = prime ? dip_di_prime_addr(di, 2) : dst_dma;
-	u32 r_uv = prime ? dip_di_prime_addr(di, 1) : src;
+	u32 r_uv = prime ? dip_di_prime_addr(di, 1) : src + (tiled ? (u32)w * rh : 0);
 	u32 w_uv = prime ? dip_di_prime_addr(di, 3) : dst;
 	u32 y_bytes = (u32)w * wh;
 	u32 dst_bytes = y_bytes * 2;
@@ -908,7 +954,8 @@ static void dip_di_program_io(struct dip_dev *dip, bool prime, enum dip_di_mode 
 	dip_update(dip, DIP_TRIGGER_LEGACY, BIT(15) | BIT(14), 0);
 	dip_write32(dip, DIP_HSD_RATIO, 0);
 	dip_write32(dip, DIP_VSD_RATIO, 0);
-	dip_update(dip, DIP_HVSP_CTRL, BIT(5) | BIT(0), prime ? 0 : BIT(5));
+	dip_update(dip, DIP_HVSP_CTRL, BIT(5) | DIP_422_CBCR_SWAP | BIT(0),
+		   prime ? 0 : BIT(5));
 	dip_update(dip, DIP_R2Y_CTRL, BIT(0), 0);
 	dip_update(dip, DIP_AVERAGE_CTRL, BIT(15), 0);
 	dip_update(dip, DIP_VSD_MODE, BIT(12), 0);
@@ -943,16 +990,19 @@ static void dip_di_program_io(struct dip_dev *dip, bool prime, enum dip_di_mode 
 	dip_write(dip, DIPR_WIDTH, w);
 	dip_write(dip, DIPR_HEIGHT, rh);
 	dip_write(dip, DIPR_PITCH, w);
-	dip_update(dip, DIPR_FORMAT, GENMASK(7, 5), BIT(5) | (prime ? 0xc0 : 0));
-	dip_update(dip, DIPR_TRIGGER, BIT(7) | BIT(6) | BIT(3), parity | (prime ? BIT(3) : 0));
+	dip_update(dip, DIPR_FORMAT, GENMASK(7, 5), BIT(5) | (prime || tiled ? 0xc0 : 0));
+	dip_update(dip, DIPR_TRIGGER, BIT(7) | BIT(6) | BIT(3),
+		   parity | (prime || tiled ? BIT(3) : 0));
 	dip_update(dip, DIPR_FIFO_MODE, BIT(15), 0);
-	dip_update(dip, DIPR_BURST, BIT(15) | BIT(14) | GENMASK(6, 0), BIT(14) | 3);
+	dip_update(dip, DIPR_BURST, BIT(15) | BIT(14) | GENMASK(6, 0),
+		   BIT(14) | (tiled ? 59 : 3));
 
 	dip_update(dip, DIPW_ENABLE, BIT(15) | BIT(14) | GENMASK(7, 0), 0);
 	dip_update(dip, DIPW_FRAME_CTRL, BIT(14) | BIT(11), BIT(11));
 	dip_update(dip, DIPW_FEATURES, BIT(4), BIT(4));
 	dip_update(dip, DIP_FORMAT_EXT, GENMASK(15, 12) | BIT(10) | BIT(9), prime ? BIT(13) : 0);
-	dip_update(dip, DIPW_MODE, BIT(14) | BIT(12) | BIT(10) | BIT(7) | BIT(6), BIT(10));
+	dip_update(dip, DIPW_MODE, BIT(14) | BIT(12) | BIT(10) | BIT(7) | BIT(6),
+		   BIT(10) | (tiled ? BIT(6) : 0));
 	dip_update(dip, DIPW_FORMAT, BIT(11) | BIT(6) | GENMASK(5, 4), BIT(11) | BIT(6));
 	dip_update(dip, DIPW_ARB, BIT(14) | GENMASK(4, 0), 7);
 	dip_update(dip, DIP_RESET, BIT(6) | GENMASK(13, 12), BIT(6) | BIT(13));
@@ -1055,7 +1105,7 @@ static int dip_di_prime(struct dip_dev *dip, enum dip_di_mode mode)
 	unsigned int i;
 	int ret;
 
-	dip_di_program_io(dip, true, mode, DIP_DI_PRIME_H, false, 0, 0);
+	dip_di_program_io(dip, true, mode, DIP_DI_PRIME_H, false, false, 0, 0);
 	dip_di_film(di, false);
 	dip_di_xc_update(di, XC_DI_FEATURES, U16_MAX, 0x00ff);
 	dip_di_xc_update(di, XC_DI_FILTER, U16_MAX, 0x000f);
@@ -1266,7 +1316,8 @@ static int dip_di_run_locked(struct dip_ctx *ctx, dma_addr_t src_dma, dma_addr_t
 			return ret;
 	}
 
-	dip_di_program_io(dip, false, mode, ctx->cap.height, bottom, src_dma, dst_dma);
+	dip_di_program_io(dip, false, mode, ctx->cap.height, bottom,
+			  ctx->out.pixelformat == V4L2_PIX_FMT_NV12_16L32, src_dma, dst_dma);
 	dip_di_program_ring(di, mode, false, ctx->cap.height);
 	dip_di_xc_update(di, XC_DI_FEATURES, BIT(10), 0);
 	dip_di_xc_update(di, XC_DI_CONTROL, BIT(12), BIT(12));
@@ -1278,14 +1329,7 @@ static int dip_di_run_locked(struct dip_ctx *ctx, dma_addr_t src_dma, dma_addr_t
 	else
 		dip_di_stage_mode8(di, !di->dnr_seeded);
 	dip_di_route(dip);
-	{
-		const struct v4l2_pix_format frame = {
-			.width = DIP_DI_WIDTH,
-			.height = ctx->cap.height,
-		};
-
-		dip_hvsp(dip, &frame, &frame);
-	}
+	dip_hvsp(dip, DIP_DI_WIDTH, ctx->cap.height, &ctx->cap);
 	dip_write32(dip, DIP_HSD_RATIO, BIT(20));
 	dip_update(dip, DIP_HVSP_CTRL, BIT(0), BIT(0));
 	dip_update(dip, DIP_VSD_MODE, BIT(12), BIT(12));
@@ -1329,9 +1373,24 @@ static void dip_worker(struct work_struct *work)
 	if (use_di) {
 		ret = dip_di_run_locked(ctx, src_dma, dst_dma, src->field);
 	} else {
+		unsigned int mirror = dip_mirror(ctx);
+
 		if (dip->di.owner)
 			dip_di_teardown_locked(dip);
-		ret = dip_run(ctx, src_dma, dst_dma);
+		if (mirror == DIP_MIRROR_180) {
+			const struct v4l2_rect full = {
+				.width = ctx->cap.width, .height = ctx->cap.height,
+			};
+
+			/* Combined DIPW mirror shifts writes by one burst. */
+			ret = dip_run(ctx, &ctx->out, &ctx->crop, src_dma, ctx->mirror_dma,
+				      DIP_MIRROR_V);
+			if (!ret)
+				ret = dip_run(ctx, &ctx->cap, &full, ctx->mirror_dma, dst_dma,
+					      DIP_MIRROR_H);
+		} else {
+			ret = dip_run(ctx, &ctx->out, &ctx->crop, src_dma, dst_dma, mirror);
+		}
 	}
 	mutex_unlock(&dip->hw_lock);
 
@@ -1413,6 +1472,37 @@ static void dip_buf_queue(struct vb2_buffer *buf)
 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(buf));
 }
 
+static int dip_prepare_streaming(struct vb2_queue *q)
+{
+	struct dip_ctx *ctx = vb2_get_drv_priv(q);
+	struct dip_dev *dip = ctx->dip;
+	size_t size = ctx->cap.sizeimage;
+
+	if (V4L2_TYPE_IS_OUTPUT(q->type) || dip_mirror(ctx) != DIP_MIRROR_180)
+		return 0;
+
+	ctx->mirror_buf = dma_alloc_coherent(dip->dev, size, &ctx->mirror_dma, GFP_KERNEL);
+	if (!ctx->mirror_buf)
+		return -ENOMEM;
+	if (!dip_dma_span(dip, ctx->mirror_dma, size)) {
+		dma_free_coherent(dip->dev, size, ctx->mirror_buf, ctx->mirror_dma);
+		ctx->mirror_buf = NULL;
+		return -ERANGE;
+	}
+	return 0;
+}
+
+static void dip_unprepare_streaming(struct vb2_queue *q)
+{
+	struct dip_ctx *ctx = vb2_get_drv_priv(q);
+
+	if (!V4L2_TYPE_IS_OUTPUT(q->type) && ctx->mirror_buf) {
+		dma_free_coherent(ctx->dip->dev, ctx->cap.sizeimage, ctx->mirror_buf,
+				  ctx->mirror_dma);
+		ctx->mirror_buf = NULL;
+	}
+}
+
 static int dip_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct dip_ctx *ctx = vb2_get_drv_priv(q);
@@ -1439,6 +1529,8 @@ static const struct vb2_ops dip_qops = {
 	.queue_setup = dip_queue_setup,
 	.buf_prepare = dip_buf_prepare,
 	.buf_queue = dip_buf_queue,
+	.prepare_streaming = dip_prepare_streaming,
+	.unprepare_streaming = dip_unprepare_streaming,
 	.start_streaming = dip_start_streaming,
 	.stop_streaming = dip_stop_streaming,
 	.wait_prepare = vb2_ops_wait_prepare,
@@ -1511,8 +1603,63 @@ static int dip_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 		return -EBUSY;
 	dip_try_fmt(file, fh, f);
 	*dip_queue_format(ctx, f->type) = f->fmt.pix;
-	if (V4L2_TYPE_IS_OUTPUT(f->type))
+	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+		ctx->crop = (struct v4l2_rect){ .width = ctx->out.width, .height = ctx->out.height };
 		dip_capture_colorimetry(&ctx->cap, &ctx->out);
+	}
+	return 0;
+}
+
+static bool dip_streaming(struct dip_ctx *ctx)
+{
+	return vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
+	       vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
+}
+
+static bool dip_full_crop(const struct dip_ctx *ctx)
+{
+	return ctx->crop.width == ctx->out.width && ctx->crop.height == ctx->out.height;
+}
+
+static int dip_g_selection(struct file *file, void *fh, struct v4l2_selection *s)
+{
+	struct dip_ctx *ctx = dip_file_ctx(file);
+
+	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
+		return -EINVAL;
+	switch (s->target) {
+	case V4L2_SEL_TGT_CROP:
+		s->r = ctx->crop;
+		return 0;
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		s->r = (struct v4l2_rect){ .width = ctx->out.width, .height = ctx->out.height };
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int dip_s_selection(struct file *file, void *fh, struct v4l2_selection *s)
+{
+	struct dip_ctx *ctx = dip_file_ctx(file);
+	const struct v4l2_pix_format *src = &ctx->out;
+	struct v4l2_rect *r = &s->r;
+	const struct dip_format *fmt = dip_find_format(src->pixelformat);
+	unsigned int h_align = fmt->cpp == 4 ? 1 : 2;
+	unsigned int v_align = fmt->cpp == 1 ? 2 : 1;
+
+	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT || s->target != V4L2_SEL_TGT_CROP)
+		return -EINVAL;
+	if (dip_streaming(ctx))
+		return -EBUSY;
+	if (r->left < 0 || r->top < 0 || r->left >= src->width || r->top >= src->height ||
+	    r->width < h_align || r->height < v_align || r->width > src->width - r->left ||
+	    r->height > src->height - r->top || !IS_ALIGNED(r->left, h_align) ||
+	    !IS_ALIGNED(r->width, h_align) || !IS_ALIGNED(r->top, v_align) ||
+	    !IS_ALIGNED(r->height, v_align))
+		return -ERANGE;
+	ctx->crop = *r;
 	return 0;
 }
 
@@ -1520,32 +1667,32 @@ static int dip_streamon(struct file *file, void *fh, enum v4l2_buf_type type)
 {
 	struct dip_ctx *ctx = dip_file_ctx(file);
 	const struct v4l2_pix_format *src = &ctx->out, *dst = &ctx->cap;
+	const struct v4l2_rect *crop = &ctx->crop;
+	bool fields = src->field == V4L2_FIELD_ALTERNATE;
+	unsigned int mirror = dip_mirror(ctx);
 
-	if (src->field == V4L2_FIELD_ALTERNATE) {
-		if (src->pixelformat != V4L2_PIX_FMT_YUYV ||
+	if (fields || ctx->dnr) {
+		if ((src->pixelformat != V4L2_PIX_FMT_YUYV &&
+		     src->pixelformat != V4L2_PIX_FMT_NV12_16L32) ||
 		    dst->pixelformat != V4L2_PIX_FMT_YUYV ||
 		    src->width != DIP_DI_WIDTH || dst->width != DIP_DI_WIDTH ||
-		    dst->height != src->height * 2 || ctx->dnr)
-			return -EINVAL;
-		return v4l2_m2m_ioctl_streamon(file, fh, type);
-	}
-	if (ctx->dnr) {
-		if (src->pixelformat != V4L2_PIX_FMT_YUYV ||
-		    dst->pixelformat != V4L2_PIX_FMT_YUYV ||
-		    src->width != DIP_DI_WIDTH || dst->width != DIP_DI_WIDTH ||
-		    src->height != dst->height || src->height > DIP_DI_MAX_HEIGHT)
+		    dst->height != src->height * (fields ? 2 : 1) ||
+		    dst->height > DIP_DI_MAX_HEIGHT || (fields && ctx->dnr) ||
+		    !dip_full_crop(ctx) || mirror)
 			return -EINVAL;
 		return v4l2_m2m_ioctl_streamon(file, fh, type);
 	}
 
-	/* Keep both tile address generators in lockstep for linear NV12. */
+	/* Linear NV12 works only when both tile address generators cancel. */
 	if (src->pixelformat == V4L2_PIX_FMT_NV12 || dst->pixelformat == V4L2_PIX_FMT_NV12) {
-		if (src->pixelformat != dst->pixelformat || src->width != dst->width ||
-		    src->height != dst->height)
+		if (src->pixelformat != dst->pixelformat || crop->width != dst->width ||
+		    crop->height != dst->height || !dip_full_crop(ctx) || mirror)
 			return -EINVAL;
 	}
-	if (src->width > 2 * dst->width || dst->width > 2 * src->width ||
-	    src->height > 2 * dst->height || dst->height > 2 * src->height)
+	if (dst->pixelformat == V4L2_PIX_FMT_NV12_16L32 && mirror)
+		return -EINVAL;
+	if (crop->width > 2 * dst->width || dst->width > 2 * crop->width ||
+	    crop->height > 2 * dst->height || dst->height > 2 * crop->height)
 		return -ERANGE;
 	if (dst->pixelformat == V4L2_PIX_FMT_XBGR32 &&
 	    src->pixelformat != V4L2_PIX_FMT_XBGR32 &&
@@ -1565,6 +1712,8 @@ static const struct v4l2_ioctl_ops dip_ioctl_ops = {
 	.vidioc_try_fmt_vid_out = dip_try_fmt,
 	.vidioc_s_fmt_vid_cap = dip_s_fmt,
 	.vidioc_s_fmt_vid_out = dip_s_fmt,
+	.vidioc_g_selection = dip_g_selection,
+	.vidioc_s_selection = dip_s_selection,
 	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
 	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
@@ -1580,14 +1729,24 @@ static int dip_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct dip_ctx *ctx = container_of(ctrl->handler, struct dip_ctx, ctrls);
 
-	if (ctrl->id == V4L2_CID_MSO9385_DIP_DNR) {
-		if (vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
-		    vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
-			return -EBUSY;
-		ctx->dnr = !!ctrl->val;
+	if (dip_streaming(ctx))
+		return -EBUSY;
+	switch (ctrl->id) {
+	case V4L2_CID_MSO9385_DIP_DNR:
+		ctx->dnr = ctrl->val;
 		return 0;
+	case V4L2_CID_HFLIP:
+		ctx->hflip = ctrl->val;
+		return 0;
+	case V4L2_CID_VFLIP:
+		ctx->vflip = ctrl->val;
+		return 0;
+	case V4L2_CID_ROTATE:
+		ctx->rotate_180 = ctrl->val == 180;
+		return 0;
+	default:
+		return -EINVAL;
 	}
-	return -EINVAL;
 }
 
 static const struct v4l2_ctrl_ops dip_ctrl_ops = {
@@ -1620,10 +1779,14 @@ static int dip_open(struct file *file)
 	ctx->out.height = 480;
 	ctx->out.pixelformat = V4L2_PIX_FMT_YUYV;
 	dip_try_format(&ctx->out, false);
+	ctx->crop = (struct v4l2_rect){ .width = ctx->out.width, .height = ctx->out.height };
 	ctx->cap = ctx->out;
 	dip_try_format(&ctx->cap, true);
-	v4l2_ctrl_handler_init(&ctx->ctrls, 1);
+	v4l2_ctrl_handler_init(&ctx->ctrls, 4);
 	v4l2_ctrl_new_custom(&ctx->ctrls, &dip_dnr_ctrl, NULL);
+	v4l2_ctrl_new_std(&ctx->ctrls, &dip_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
+	v4l2_ctrl_new_std(&ctx->ctrls, &dip_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
+	v4l2_ctrl_new_std(&ctx->ctrls, &dip_ctrl_ops, V4L2_CID_ROTATE, 0, 180, 180, 0);
 	if (ctx->ctrls.error) {
 		ret = ctx->ctrls.error;
 		v4l2_ctrl_handler_free(&ctx->ctrls);

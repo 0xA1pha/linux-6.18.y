@@ -6,7 +6,8 @@
 
 /*
  * Enable Mode 8 temporal noise reduction (DNR) on progressive 1920-wide
- * packed YUYV streams.  0 = off (default), 1 = C2P_DIP level 2 DNR.
+ * YUYV or NV12_16L32 input with YUYV capture of the same size.
+ * 0 = off (default), 1 = C2P_DIP level 2 DNR.
  */
 #define V4L2_CID_MSO9385_DIP_DNR (V4L2_CID_USER_MSO9385_DIP_BASE + 0)
 
