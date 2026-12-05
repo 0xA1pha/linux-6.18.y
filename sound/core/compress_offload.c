@@ -126,6 +126,13 @@ static int snd_compr_open(struct inode *inode, struct file *f)
 		return -ENOMEM;
 	}
 	runtime->state = SNDRV_PCM_STATE_OPEN;
+	/* The file operations pin this core, not the card driver's callbacks. */
+	if (!try_module_get(compr->card->module)) {
+		kfree(runtime);
+		kfree(data);
+		snd_card_unref(compr->card);
+		return -ENODEV;
+	}
 	init_waitqueue_head(&runtime->sleep);
 #if IS_ENABLED(CONFIG_SND_COMPRESS_ACCEL)
 	INIT_LIST_HEAD(&runtime->tasks);
@@ -137,6 +144,7 @@ static int snd_compr_open(struct inode *inode, struct file *f)
 	if (ret) {
 		kfree(runtime);
 		kfree(data);
+		module_put(compr->card->module);
 	}
 	snd_card_unref(compr->card);
 	return ret;
@@ -146,6 +154,7 @@ static int snd_compr_free(struct inode *inode, struct file *f)
 {
 	struct snd_compr_file *data = f->private_data;
 	struct snd_compr_runtime *runtime = data->stream.runtime;
+	struct module *owner = data->stream.device->card->module;
 
 	cancel_delayed_work_sync(&data->stream.error_work);
 
@@ -166,6 +175,7 @@ static int snd_compr_free(struct inode *inode, struct file *f)
 		kfree(data->stream.runtime->buffer);
 	kfree(data->stream.runtime);
 	kfree(data);
+	module_put(owner);
 	return 0;
 }
 

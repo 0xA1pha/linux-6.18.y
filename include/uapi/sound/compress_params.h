@@ -303,6 +303,16 @@ struct snd_dec_wma {
 	__u32 adv_encoder_option;
 	__u32 adv_encoder_option2;
 	__u32 reserved;
+	__u32 bits_per_sample;	/* encoded stream precision */
+	__u32 channel_mask;	/* WAVEFORMATEXTENSIBLE speaker mask */
+} __attribute__((packed, aligned(4)));
+
+/* RealAudio Cook decoder parameters for a single coded substream. */
+struct snd_dec_real {
+	__u32 samples_per_channel;
+	__u32 num_regions;
+	__u32 start_region;
+	__u32 quant_bits;
 } __attribute__((packed, aligned(4)));
 
 struct snd_dec_alac {
@@ -370,6 +380,7 @@ union snd_codec_options {
 	struct snd_enc_generic generic;
 	struct snd_dec_flac flac_d;
 	struct snd_dec_wma wma_d;
+	struct snd_dec_real real_d;
 	struct snd_dec_alac alac_d;
 	struct snd_dec_ape ape_d;
 	struct snd_dec_opus opus_d;
@@ -447,9 +458,8 @@ struct snd_codec_desc {
  * @ch_mode: Channel mode for encoder. See SND_AUDIOCHANMODE defines
  * @format: Format of encoded bistream. Mandatory when defined.
  *		See SND_AUDIOSTREAMFORMAT defines.
- * @align: Block alignment in bytes of an audio sample.
- *		Only required for PCM or IEC formats.
- * @options: encoder-specific settings
+ * @align: Block alignment in bytes for PCM, IEC, WMA or RealAudio.
+ * @options: codec-specific settings.
  * @pcm_format: Output (for decoders) or input (for encoders)
  *               PCM formats (required to accel mode, 0 for other modes)
  * @reserved: reserved for future use
