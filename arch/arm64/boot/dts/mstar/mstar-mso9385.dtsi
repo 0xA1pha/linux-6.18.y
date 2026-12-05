@@ -294,6 +294,16 @@
 			status = "disabled";
 		};
 
+		sha: crypto@1f341600 {
+			compatible = "mstar,mso9385-sha";
+			reg = <0x0 0x1f341600 0x0 0x108>;
+		};
+
+		rng: rng@1f34384c {
+			compatible = "mstar,mso9385-rng";
+			reg = <0x0 0x1f34384c 0x0 0x4>;
+		};
+
 		emac: ethernet@1f344200 {
 			compatible = "mstar,mso9385-emac";
 			reg = <0x0 0x1f344200 0x0 0x200>,

@@ -11,6 +11,20 @@ menuconfig CRYPTO_HW
 
 if CRYPTO_HW
 
+config CRYPTO_DEV_MSO9385_SHA
+	tristate "MStar MSO9385 SHA-256 accelerator"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	depends on HAS_IOMEM && OF
+	select CRYPTO_HASH
+	default m
+	help
+	  SHA-256 using the non-secure command FIFO on MStar MSO9385.
+	  This driver transfers message blocks through registers; it does not
+	  access OTP or secure keys, or change host security policy. The Crypto
+	  API provides synchronous hashing and its asynchronous-hash wrapper.
+
+	  To compile as a module, choose M: the module is mso9385-sha.
+
 source "drivers/crypto/allwinner/Kconfig"
 
 config CRYPTO_DEV_PADLOCK

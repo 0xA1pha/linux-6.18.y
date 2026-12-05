@@ -21,6 +21,19 @@ menuconfig HW_RANDOM
 
 if HW_RANDOM
 
+config HW_RANDOM_MSO9385
+	tristate "MStar MSO9385 random number generator"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	depends on HAS_IOMEM
+	default m
+	help
+	  Register-interface RNG on the MStar MSO9385. This driver does not
+	  access OTP, secure keys, or change security policy. Source entropy
+	  is not characterized, so the driver supplies raw data without
+	  crediting entropy to the kernel random pool.
+
+	  To compile as a module, choose M: the module is mso9385-rng.
+
 config HW_RANDOM_TIMERIOMEM
 	tristate "Timer IOMEM HW Random Number Generator support"
 	depends on HAS_IOMEM
