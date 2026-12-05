@@ -77,12 +77,17 @@
 #define GE_STATUS_FIFO_SLOTS        GENMASK(15, 11)
 #define GE_STATUS_FIFO_EMPTY        BIT(15)
 #define GE_FORMAT_RGB565            8
+#define GE_FORMAT_YUV422            0x0e
 #define GE_FORMAT_ARGB8888          0x0f
 #define GE_FORMAT_ABGR8888          0x1e
 #define GE_BLEND_COPY               0
 #define GE_BLEND_SRC_ALPHA          2
 #define GE_DST_ALPHA_SOURCE         BIT(8)
 #define GE_ALPHA_OPAQUE             0xff
+#define GE_CSC_RGB_TO_YUV_FULL       BIT(0)
+#define GE_CSC_SRC_YUYV              BIT(4)
+#define GE_CSC_DST_YUYV              BIT(6)
+#define GE_CSC_CONVERT               BIT(8)
 #define GE_ROTATE_DEFAULT           BIT(6)
 #define GE_CMD_FILL                 0x30
 #define GE_CMD_BITBLT               BIT(6)
@@ -108,11 +113,13 @@ static const struct mso9385_ge_format {
 	u8 hw_format;
 	u8 bytes_per_pixel;
 	bool has_alpha;
+	bool yuv;
 } mso9385_ge_formats[] = {
 	{ V4L2_PIX_FMT_RGB565, GE_FORMAT_RGB565, 2, false },
 	{ V4L2_PIX_FMT_ABGR32, GE_FORMAT_ARGB8888, 4, true },
 	{ V4L2_PIX_FMT_XBGR32, GE_FORMAT_ARGB8888, 4, false },
 	{ V4L2_PIX_FMT_RGBA32, GE_FORMAT_ABGR8888, 4, true },
+	{ V4L2_PIX_FMT_YUYV, GE_FORMAT_YUV422, 2, false, true },
 };
 
 struct mso9385_ge_buffer {
@@ -277,6 +284,8 @@ static void mso9385_ge_program(struct mso9385_ge *ge,
 	u16 config = GE_CONFIG_INIT | GE_ENABLE;
 	u16 enable = GE_ENABLE;
 	u16 cmd = GE_CMD_BITBLT;
+	u16 csc = (!fill && in_fmt->yuv ? GE_CSC_SRC_YUYV : 0) |
+		  (out_fmt->yuv ? GE_CSC_DST_YUYV : 0);
 
 	if (rotation & 1)
 		swap(dst_w, dst_h);
@@ -310,9 +319,21 @@ static void mso9385_ge_program(struct mso9385_ge *ge,
 	    (ge_read(ge, GE_REG_EN) & GE_EXT_PIXEL_MODE))
 		ge_write(ge, GE_REG_EN, enable | GE_CALC_SRC_SIZE);
 
+	/*
+	 * MDrv_GE_SetYUVMode packs CSC in the low byte of register 0x1f.
+	 * The finite C2P patch probe establishes BT.601 limited YUYV -> RGB
+	 * and RGB -> limited/full YUYV. Bit 2 clamps; it is not a matrix select.
+	 * MDrv_GE_BitBltEX bypasses CSC only for YUV422 -> YUV422.
+	 */
+	if (fill || !(in_fmt->yuv && out_fmt->yuv))
+		csc |= GE_CSC_CONVERT;
+	if (!in_fmt->yuv && out_fmt->yuv &&
+	    out->quantization == V4L2_QUANTIZATION_FULL_RANGE)
+		csc |= GE_CSC_RGB_TO_YUV_FULL;
 	/* GE_ConvertAPIAddr2HAL leaves bit 31 clear for MIU0. */
 	ge_write(ge, GE_REG_MIU_SELECT,
-		 (ge_read(ge, GE_REG_MIU_SELECT) & ~(BIT(13) | BIT(14))) | BIT(8));
+		 (ge_read(ge, GE_REG_MIU_SELECT) &
+		  ~(GENMASK(8, 0) | BIT(13) | BIT(14))) | csc);
 	ge_write(ge, GE_REG_DST_ADDR_LO, dst);
 	ge_write(ge, GE_REG_DST_ADDR_HI, dst >> 16);
 	ge_write(ge, GE_REG_DST_STRIDE, out->bytesperline);
@@ -540,11 +561,28 @@ static void mso9385_ge_try_fmt(struct v4l2_pix_format *pix)
 
 	pix->pixelformat = fmt->fourcc;
 	pix->width = clamp_t(u32, pix->width, 1, GE_MAX_DIM);
+	if (fmt->yuv)
+		pix->width = max(pix->width & ~1U, 2U);
 	pix->height = clamp_t(u32, pix->height, 1, GE_MAX_DIM);
 	pix->field = V4L2_FIELD_NONE;
 	pix->bytesperline = pix->width * fmt->bytes_per_pixel;
 	pix->sizeimage = pix->bytesperline * pix->height;
-	pix->colorspace = V4L2_COLORSPACE_SRGB;
+	if (fmt->yuv) {
+		if (!pix->colorspace)
+			pix->colorspace = V4L2_COLORSPACE_SMPTE170M;
+		if (!pix->ycbcr_enc)
+			pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
+		if (!pix->quantization)
+			pix->quantization = V4L2_MAP_QUANTIZATION_DEFAULT(false,
+						pix->colorspace, pix->ycbcr_enc);
+	} else {
+		pix->colorspace = V4L2_COLORSPACE_SRGB;
+		pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+		if (!pix->quantization)
+			pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	}
+	if (!pix->xfer_func)
+		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
 }
 
 static int mso9385_ge_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
@@ -616,8 +654,42 @@ static int mso9385_ge_s_selection(struct file *file, void *fh, struct v4l2_selec
 	    !r->width || !r->height || r->width > src->width - r->left ||
 	    r->height > src->height - r->top)
 		return -ERANGE;
+	if (mso9385_ge_find_format(src->pixelformat)->yuv &&
+	    !IS_ALIGNED(r->left | r->width, 2))
+		return -EINVAL;
 	ctx->crop = *r;
 	return 0;
+}
+
+static int mso9385_ge_check_color(const struct mso9385_ge_ctx *ctx,
+				  const struct mso9385_ge_buffer *buf)
+{
+	const struct v4l2_pix_format *src = &ctx->src.pix;
+	const struct v4l2_pix_format *dst = &ctx->dst.pix;
+	bool src_yuv = buf->operation != V4L2_MSO9385_GE_SOLID_FILL &&
+		       mso9385_ge_find_format(src->pixelformat)->yuv;
+	bool dst_yuv = mso9385_ge_find_format(dst->pixelformat)->yuv;
+
+	if (!src_yuv && !dst_yuv)
+		return buf->operation == V4L2_MSO9385_GE_SOLID_FILL ||
+		       src->quantization == dst->quantization ? 0 : -EINVAL;
+	/* Fill and alpha compositing are currently RGB-only operations. */
+	if (buf->operation != V4L2_MSO9385_GE_COPY_OR_SCALE)
+		return -EINVAL;
+	if (src_yuv && dst_yuv)
+		return src->colorspace == dst->colorspace &&
+		       src->ycbcr_enc == dst->ycbcr_enc &&
+		       src->quantization == dst->quantization &&
+		       src->xfer_func == dst->xfer_func ? 0 : -EINVAL;
+	/* No programmable GE matrix or full-range YUV input mode is established. */
+	if (src_yuv)
+		return src->ycbcr_enc == V4L2_YCBCR_ENC_601 &&
+		       src->quantization == V4L2_QUANTIZATION_LIM_RANGE &&
+		       dst->quantization == V4L2_QUANTIZATION_FULL_RANGE ? 0 : -EINVAL;
+	return src->quantization == V4L2_QUANTIZATION_FULL_RANGE &&
+	       dst->ycbcr_enc == V4L2_YCBCR_ENC_601 &&
+	       (dst->quantization == V4L2_QUANTIZATION_LIM_RANGE ||
+		dst->quantization == V4L2_QUANTIZATION_FULL_RANGE) ? 0 : -EINVAL;
 }
 
 static int mso9385_ge_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
@@ -645,6 +717,8 @@ static int mso9385_ge_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
 	buf->rotation = ctx->rotate->cur.val / 90;
 	buf->bg_color = ctx->bg_color->cur.val;
 	mutex_unlock(ctx->ctrl_handler.lock);
+	if (mso9385_ge_check_color(ctx, buf))
+		return -EINVAL;
 	if (buf->operation != V4L2_MSO9385_GE_SOLID_FILL) {
 		if (buf->operation == V4L2_MSO9385_GE_ALPHA_BLEND &&
 		    !mso9385_ge_find_format(ctx->src.pix.pixelformat)->has_alpha)
@@ -879,5 +953,5 @@ static struct platform_driver mso9385_ge_driver = {
 };
 module_platform_driver(mso9385_ge_driver);
 
-MODULE_DESCRIPTION("MStar MSO9385 GE RGB565 V4L2 mem2mem driver");
+MODULE_DESCRIPTION("MStar MSO9385 GE RGB/YUYV V4L2 mem2mem driver");
 MODULE_LICENSE("GPL");

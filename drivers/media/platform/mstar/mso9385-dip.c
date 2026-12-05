@@ -377,13 +377,22 @@ struct dip_format {
 	u8 read;
 	u8 write;
 	u8 min_width;
+	bool rgb;
+	bool capture_only;
+	u16 write_swap;
 };
 
 static const struct dip_format dip_formats[] = {
 	{ V4L2_PIX_FMT_YUYV,        2, 0, 0,  64 },
 	{ V4L2_PIX_FMT_NV12,        1, 3, 3, 128 },
 	{ V4L2_PIX_FMT_NV12_16L32,  1, 3, 3, 128 },
-	{ V4L2_PIX_FMT_XBGR32,      4, 2, 2,  32 },
+	{ V4L2_PIX_FMT_XBGR32,      4, 2, 2,  32, true },
+	{ V4L2_PIX_FMT_ABGR32,      4, 2, 2,  32, true },
+	{ V4L2_PIX_FMT_RGB565,      2, 1, 1,  64, true },
+	/* HAL_XC_DIP_Set{UV,YC}Swap affect DIPW, not the DIPR reader. */
+	{ V4L2_PIX_FMT_YVYU,        2, 0, 0,  64, false, true, BIT(14) },
+	{ V4L2_PIX_FMT_UYVY,        2, 0, 0,  64, false, true, BIT(15) },
+	{ V4L2_PIX_FMT_NV21,        1, 3, 3, 128, false, true, BIT(14) },
 };
 
 struct dip_dev {
@@ -484,8 +493,8 @@ static u32 dip_payload(const struct v4l2_pix_format *p)
 static void dip_capture_colorimetry(struct v4l2_pix_format *dst,
 				   const struct v4l2_pix_format *src)
 {
-	bool in_rgb = src->pixelformat == V4L2_PIX_FMT_XBGR32;
-	bool out_rgb = dst->pixelformat == V4L2_PIX_FMT_XBGR32;
+	bool in_rgb = dip_find_format(src->pixelformat)->rgb;
+	bool out_rgb = dip_find_format(dst->pixelformat)->rgb;
 
 	dst->colorspace = src->colorspace;
 	dst->xfer_func = src->xfer_func;
@@ -494,8 +503,9 @@ static void dip_capture_colorimetry(struct v4l2_pix_format *dst,
 	if (in_rgb == out_rgb)
 		return;
 
-	/* RGB/YUV conversion uses the fixed BT.601 hardware matrices. */
+	/* DIPW CSC: BT.601 limited YUV -> full RGB; full RGB -> full YUV. */
 	dst->ycbcr_enc = V4L2_YCBCR_ENC_601;
+	dst->colorspace = out_rgb ? V4L2_COLORSPACE_SRGB : V4L2_COLORSPACE_SMPTE170M;
 	dst->quantization = V4L2_QUANTIZATION_FULL_RANGE;
 }
 
@@ -507,10 +517,16 @@ static void dip_try_format(struct v4l2_pix_format *p, bool capture)
 	unsigned int max_height = wide ? DIP_MAX_READ_HEIGHT : DIP_MAX_HEIGHT;
 	unsigned int height_align = f->cpp == 1 ? 64 : 1;
 	bool extended = p->priv == V4L2_PIX_FMT_PRIV_MAGIC;
-	bool rgb = f->cpp == 4;
+	bool rgb = f->rgb;
 	bool alternate = !capture && (f->fourcc == V4L2_PIX_FMT_YUYV ||
 				      f->fourcc == V4L2_PIX_FMT_NV12_16L32) &&
 			 p->field == V4L2_FIELD_ALTERNATE;
+
+	if (!capture && f->capture_only) {
+		p->pixelformat = V4L2_PIX_FMT_YUYV;
+		dip_try_format(p, false);
+		return;
+	}
 
 	p->pixelformat = f->fourcc;
 	if (alternate) {
@@ -532,7 +548,7 @@ static void dip_try_format(struct v4l2_pix_format *p, bool capture)
 		p->colorspace = rgb ? V4L2_COLORSPACE_SRGB : V4L2_COLORSPACE_SMPTE170M;
 	if (!extended || rgb || p->ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT)
 		p->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(p->colorspace);
-	if (!extended || rgb || p->quantization == V4L2_QUANTIZATION_DEFAULT)
+	if (!extended || p->quantization == V4L2_QUANTIZATION_DEFAULT)
 		p->quantization = V4L2_MAP_QUANTIZATION_DEFAULT(rgb, p->colorspace,
 							       p->ycbcr_enc);
 	if (!extended || rgb || p->xfer_func == V4L2_XFER_FUNC_DEFAULT)
@@ -659,8 +675,8 @@ static void dip_program(struct dip_dev *dip, const struct v4l2_pix_format *s,
 	u32 hsd = 0;
 	u32 s_y = s->bytesperline * s->height, d_y = d->bytesperline * d->height;
 	bool s_420 = sf->cpp == 1, d_420 = df->cpp == 1;
-	bool y2r = sf->cpp != 4 && df->cpp == 4;
-	bool r2y = sf->cpp == 4 && df->cpp != 4;
+	bool y2r = !sf->rgb && df->rgb;
+	bool r2y = sf->rgb && !df->rgb;
 	u16 source = BIT(9) | (dip_read(dip, DIP_PATH_STATUS) & BIT(15) ? 0 : BIT(8));
 	unsigned int fetch = s->width;
 	unsigned int burst = min_t(unsigned int, 32, d->bytesperline / 64);
@@ -697,7 +713,9 @@ static void dip_program(struct dip_dev *dip, const struct v4l2_pix_format *s,
 	dip_update(dip, DIP_PROGRESSIVE, BIT(11), 0);
 	dip_update(dip, DIP_TRIGGER_LEGACY, BIT(15), d_420 ? BIT(15) : 0);
 	dip_update(dip, DIP_TRIGGER_LEGACY, BIT(14), 0);
-	dip_write(dip, DIPW_ENABLE, DIPW_STOPPED | (df->cpp == 4 ? 0xff : 0));
+	/* DIPW alpha is constant opaque, including ABGR32 capture. */
+	dip_write(dip, DIPW_ENABLE, DIPW_STOPPED | df->write_swap |
+		  (df->cpp == 4 ? 0xff : 0));
 	dip_write(dip, DIPW_FRAME_CTRL, BIT(11));
 	dip_update(dip, DIPW_FEATURES, BIT(4), BIT(4));
 	dip_update(dip, DIP_FORMAT_EXT, GENMASK(14, 12) | DIPW_VFLIP | DIPW_HFLIP,
@@ -712,12 +730,12 @@ static void dip_program(struct dip_dev *dip, const struct v4l2_pix_format *s,
 		    scale_width != d->width || crop->height != d->height ? BIT(20) : 0);
 	/* Horizontal-only reversal swaps Cb and Cr in each packed pair. */
 	dip_update(dip, DIP_HVSP_CTRL, BIT(5) | DIP_422_CBCR_SWAP | BIT(0),
-		   BIT(0) | (df->cpp != 4 ? BIT(5) : 0) |
-		   (mirror == DIP_MIRROR_H && df->fourcc == V4L2_PIX_FMT_YUYV ?
+		   BIT(0) | (!df->rgb ? BIT(5) : 0) |
+		   (mirror == DIP_MIRROR_H && !df->rgb && !d_420 ?
 		    DIP_422_CBCR_SWAP : 0));
 	dip_update(dip, DIP_R2Y_CTRL, BIT(0), r2y ? BIT(0) : 0);
 	dip_update(dip, DIP_AVERAGE_CTRL, BIT(15), 0);
-	dip_update(dip, DIP_VSD_MODE, BIT(12), df->cpp != 4 ? BIT(12) : 0);
+	dip_update(dip, DIP_VSD_MODE, BIT(12), !df->rgb ? BIT(12) : 0);
 	dip_write(dip, DIP_CAPTURE_VDELAY, 0);
 	dip_write(dip, DIP_CAPTURE_HDELAY, 0);
 	dip_update(dip, DIP_CAPTURE_CTRL, 3, 3);
@@ -731,7 +749,7 @@ static void dip_program(struct dip_dev *dip, const struct v4l2_pix_format *s,
 
 	/* MIU0 addresses are in 32-byte bursts; pitch is in pixels. */
 	dip_update(dip, DIP_INPUT_CSC, GENMASK(1, 0), 0);
-	dip_update(dip, DIP_INPUT_LAYOUT, BIT(10) | BIT(9), sf->cpp != 4 ? BIT(9) : 0);
+	dip_update(dip, DIP_INPUT_LAYOUT, BIT(10) | BIT(9), !sf->rgb ? BIT(9) : 0);
 	dip_update(dip, DIP_INPUT_ENABLE, GENMASK(1, 0), GENMASK(1, 0));
 	dip_update(dip, DIPR_SOURCE_MODE, GENMASK(9, 0), source);
 	dip_update(dip, DIP_MIU_SELECT, GENMASK(15, 13) | BIT(9), 0);
@@ -1573,10 +1591,17 @@ static int dip_querycap(struct file *file, void *fh, struct v4l2_capability *cap
 
 static int dip_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 {
-	if (f->index >= ARRAY_SIZE(dip_formats))
-		return -EINVAL;
-	f->pixelformat = dip_formats[f->index].fourcc;
-	return 0;
+	unsigned int i, index = 0;
+
+	for (i = 0; i < ARRAY_SIZE(dip_formats); i++) {
+		if (V4L2_TYPE_IS_OUTPUT(f->type) && dip_formats[i].capture_only)
+			continue;
+		if (index++ == f->index) {
+			f->pixelformat = dip_formats[i].fourcc;
+			return 0;
+		}
+	}
+	return -EINVAL;
 }
 
 static int dip_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
@@ -1646,7 +1671,7 @@ static int dip_s_selection(struct file *file, void *fh, struct v4l2_selection *s
 	const struct v4l2_pix_format *src = &ctx->out;
 	struct v4l2_rect *r = &s->r;
 	const struct dip_format *fmt = dip_find_format(src->pixelformat);
-	unsigned int h_align = fmt->cpp == 4 ? 1 : 2;
+	unsigned int h_align = fmt->rgb ? 1 : 2;
 	unsigned int v_align = fmt->cpp == 1 ? 2 : 1;
 
 	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT || s->target != V4L2_SEL_TGT_CROP)
@@ -1667,6 +1692,8 @@ static int dip_streamon(struct file *file, void *fh, enum v4l2_buf_type type)
 {
 	struct dip_ctx *ctx = dip_file_ctx(file);
 	const struct v4l2_pix_format *src = &ctx->out, *dst = &ctx->cap;
+	const struct dip_format *sf = dip_find_format(src->pixelformat);
+	const struct dip_format *df = dip_find_format(dst->pixelformat);
 	const struct v4l2_rect *crop = &ctx->crop;
 	bool fields = src->field == V4L2_FIELD_ALTERNATE;
 	unsigned int mirror = dip_mirror(ctx);
@@ -1683,21 +1710,28 @@ static int dip_streamon(struct file *file, void *fh, enum v4l2_buf_type type)
 		return v4l2_m2m_ioctl_streamon(file, fh, type);
 	}
 
-	/* Linear NV12 works only when both tile address generators cancel. */
-	if (src->pixelformat == V4L2_PIX_FMT_NV12 || dst->pixelformat == V4L2_PIX_FMT_NV12) {
-		if (src->pixelformat != dst->pixelformat || crop->width != dst->width ||
-		    crop->height != dst->height || !dip_full_crop(ctx) || mirror)
+	/* Linear 420 needs matching reader/writer tile address generators. */
+	if (src->pixelformat == V4L2_PIX_FMT_NV12 ||
+	    dst->pixelformat == V4L2_PIX_FMT_NV12 || dst->pixelformat == V4L2_PIX_FMT_NV21) {
+		if (src->pixelformat != V4L2_PIX_FMT_NV12 ||
+		    (dst->pixelformat != V4L2_PIX_FMT_NV12 && dst->pixelformat != V4L2_PIX_FMT_NV21) ||
+		    crop->width != dst->width || crop->height != dst->height ||
+		    !dip_full_crop(ctx) || mirror)
 			return -EINVAL;
 	}
+	/* The second pass of a 180-degree mirror must be DIPR-readable. */
+	if (mirror == DIP_MIRROR_180 && df->capture_only)
+		return -EINVAL;
 	if (dst->pixelformat == V4L2_PIX_FMT_NV12_16L32 && mirror)
 		return -EINVAL;
 	if (crop->width > 2 * dst->width || dst->width > 2 * crop->width ||
 	    crop->height > 2 * dst->height || dst->height > 2 * crop->height)
 		return -ERANGE;
-	if (dst->pixelformat == V4L2_PIX_FMT_XBGR32 &&
-	    src->pixelformat != V4L2_PIX_FMT_XBGR32 &&
-	    (src->ycbcr_enc != V4L2_YCBCR_ENC_601 ||
-	     src->quantization != V4L2_QUANTIZATION_LIM_RANGE))
+	/* Only the observed BT.601/range pairs are programmed by this path. */
+	if (sf->rgb != df->rgb &&
+	    (src->quantization != (sf->rgb ? V4L2_QUANTIZATION_FULL_RANGE :
+					  V4L2_QUANTIZATION_LIM_RANGE) ||
+	     (!sf->rgb && src->ycbcr_enc != V4L2_YCBCR_ENC_601)))
 		return -EINVAL;
 	return v4l2_m2m_ioctl_streamon(file, fh, type);
 }
