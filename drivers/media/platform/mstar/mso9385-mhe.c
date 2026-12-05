@@ -54,6 +54,9 @@
 /* HEV Bank register indices (offset = idx * 4 from 0x1f223600) */
 #define HEV_REG_CTRL		0x00
 #define HEV_REG_MODE		0x01
+/* MDrv_MHE_ConvertColorFormat accepts only the NV12 loader on C2P. */
+#define HEV_MODE_ENCODE		BIT(1)
+#define HEV_MODE_PICTURE_P	BIT(4)
 #define HEV_REG_PIC_W_M1	0x02
 #define HEV_REG_PIC_H_M1	0x03
 #define HEV_REG_STRIDE_Y	0x04
@@ -784,8 +787,9 @@ static void mhe_program_and_fire(struct mso9385_mhe_ctx *ctx,
 	hev_w16(d, HEV_REG_CTRL, 0x0000);
 	hev_w16(d, HEV_REG_CTRL, 0x0002);
 
-	/* Picture & input parameters (linear NV12/NV12M) */
-	hev_w16(d, HEV_REG_MODE, is_idr ? 0x0002 : 0x0012);
+	/* Picture & input parameters (linear NV12/NV12M). */
+	hev_w16(d, HEV_REG_MODE, HEV_MODE_ENCODE |
+		(is_idr ? 0 : HEV_MODE_PICTURE_P));
 	hev_w16(d, HEV_REG_PIC_W_M1, w - 1);
 	hev_w16(d, HEV_REG_PIC_H_M1, h - 1);
 	hev_w16(d, HEV_REG_STRIDE_Y, ctx->src_pix.plane_fmt[0].bytesperline);
@@ -1086,7 +1090,8 @@ static void mhe_device_run(void *priv)
 	if (!src_vb || !dst_vb)
 		return;
 
-	src_dma = vb2_dma_contig_plane_dma_addr(&src_vb->vb2_buf, 0);
+	src_dma = vb2_dma_contig_plane_dma_addr(&src_vb->vb2_buf, 0) +
+		  src_vb->vb2_buf.planes[0].data_offset;
 	dst_dma = vb2_dma_contig_plane_dma_addr(&dst_vb->vb2_buf, 0);
 	dst_va = vb2_plane_vaddr(&dst_vb->vb2_buf, 0);
 	dst_size = vb2_plane_size(&dst_vb->vb2_buf, 0);
@@ -1101,7 +1106,8 @@ static void mhe_device_run(void *priv)
 	if (ret)
 		goto err_fail;
 	if (ctx->src_pix.num_planes == 2) {
-		dma_addr_t uv_dma = vb2_dma_contig_plane_dma_addr(&src_vb->vb2_buf, 1);
+		dma_addr_t uv_dma = vb2_dma_contig_plane_dma_addr(&src_vb->vb2_buf, 1) +
+				    src_vb->vb2_buf.planes[1].data_offset;
 
 		ret = mhe_dma_to_miu0(d, uv_dma, &cur_uv_miu);
 		if (ret)
@@ -1190,11 +1196,17 @@ static void mhe_fill_src_fmt(struct v4l2_pix_format_mplane *pix, u32 w, u32 h)
 	u8 ycbcr_enc = pix->ycbcr_enc;
 	u8 quantization = pix->quantization;
 	u8 xfer_func = pix->xfer_func;
+	u32 stride_y = pix->plane_fmt[0].bytesperline;
+	u32 stride_c = pix->plane_fmt[1].bytesperline;
 
 	w = clamp_t(u32, ALIGN(w ? w : MHE_DEF_WIDTH, MHE_ALIGN),
 		    MHE_MIN_WIDTH, MHE_MAX_WIDTH);
 	h = clamp_t(u32, ALIGN(h ? h : MHE_DEF_HEIGHT, MHE_ALIGN),
 		    MHE_MIN_HEIGHT, MHE_MAX_HEIGHT);
+	/* STRIDE_C bit 15 is a mode flag, not part of the byte pitch. */
+	stride_y = ALIGN(clamp_t(u32, stride_y, w, 0x7fe0), MHE_ALIGN);
+	stride_c = is_m ? ALIGN(clamp_t(u32, stride_c, w, 0x7fe0), MHE_ALIGN) :
+			  stride_y;
 
 	memset(pix, 0, sizeof(*pix));
 	pix->width = w;
@@ -1205,16 +1217,17 @@ static void mhe_fill_src_fmt(struct v4l2_pix_format_mplane *pix, u32 w, u32 h)
 	pix->ycbcr_enc = ycbcr_enc;
 	pix->quantization = quantization;
 	pix->xfer_func = xfer_func;
+	mso9385_vui_normalize(pix);
 	if (is_m) {
 		pix->num_planes = 2;
-		pix->plane_fmt[0].bytesperline = w;
-		pix->plane_fmt[0].sizeimage = w * h;
-		pix->plane_fmt[1].bytesperline = w;
-		pix->plane_fmt[1].sizeimage = w * h / 2;
+		pix->plane_fmt[0].bytesperline = stride_y;
+		pix->plane_fmt[0].sizeimage = stride_y * h;
+		pix->plane_fmt[1].bytesperline = stride_c;
+		pix->plane_fmt[1].sizeimage = stride_c * h / 2;
 	} else {
 		pix->num_planes = 1;
-		pix->plane_fmt[0].bytesperline = w;
-		pix->plane_fmt[0].sizeimage = w * h * 3 / 2;
+		pix->plane_fmt[0].bytesperline = stride_y;
+		pix->plane_fmt[0].sizeimage = stride_y * h * 3 / 2;
 	}
 }
 
@@ -1688,11 +1701,15 @@ static int mhe_buf_prepare(struct vb2_buffer *vb)
 	unsigned int i;
 
 	for (i = 0; i < pix->num_planes; i++) {
-		if (vb2_plane_size(vb, i) < pix->plane_fmt[i].sizeimage)
+		u32 offset = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
+			     vb->planes[i].data_offset : 0;
+
+		if (offset > vb2_plane_size(vb, i) ||
+		    pix->plane_fmt[i].sizeimage > vb2_plane_size(vb, i) - offset)
 			return -EINVAL;
 		if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
 			vb2_set_plane_payload(vb, i,
-					      pix->plane_fmt[i].sizeimage);
+					      offset + pix->plane_fmt[i].sizeimage);
 		else
 			vb2_set_plane_payload(vb, i, 0);
 	}

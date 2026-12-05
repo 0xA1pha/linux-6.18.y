@@ -11,6 +11,20 @@ struct mso9385_vui_color {
 	bool full_range;
 };
 
+static inline void
+mso9385_vui_normalize(struct v4l2_pix_format_mplane *pix)
+{
+	if (!pix->colorspace)
+		pix->colorspace = V4L2_COLORSPACE_REC709;
+	if (!pix->xfer_func)
+		pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
+	if (!pix->ycbcr_enc)
+		pix->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
+	if (!pix->quantization)
+		pix->quantization = V4L2_MAP_QUANTIZATION_DEFAULT(false,
+				pix->colorspace, pix->ycbcr_enc);
+}
+
 /* H.264 and HEVC use the same H.273 values for video signal type. */
 static inline struct mso9385_vui_color
 mso9385_vui_color(const struct v4l2_pix_format_mplane *pix)
@@ -73,6 +87,9 @@ mso9385_vui_color(const struct v4l2_pix_format_mplane *pix)
 		break;
 	case V4L2_XFER_FUNC_DCI_P3:
 		color.transfer = 17;
+		break;
+	case V4L2_XFER_FUNC_ARIB_STD_B67:
+		color.transfer = 18;
 		break;
 	}
 

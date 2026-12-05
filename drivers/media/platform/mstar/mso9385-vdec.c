@@ -215,6 +215,12 @@ MODULE_PARM_DESC(p010_output,
 #define SHM_INIT_DONE_OFF	0x0d4
 #define SHM_DECQ_NUM_OFF	0x0e8
 #define SHM_DISPQ_NUM_OFF	0x0ea
+#define SHM_VUI_OFF_FIELD	332
+#define SHM_VUI_SIZE		28
+#define SHM_MASTERING_OFF_FIELD	3456
+#define SHM_MASTERING_SIZE	28
+#define SHM_CLL_OFF_FIELD		3464
+#define SHM_CLL_SIZE		6
 #define SHM_DISPQ_SIZE_OFF	0x1a8
 #define SHM_DISPQ_BASE_OFF	0x1ac
 #define SHM_DISPQ_ENTRY_SZ	60
@@ -1781,7 +1787,7 @@ static void vdec_cap_geometry(u32 fourcc, u32 width, u32 height,
 	*sizeimage = *bpl * ALIGN(height, align_h) * 3 / 2;
 }
 
-/* Colorimetry: firmware exposes VUI colour_primaries only; derive the rest. */
+/* Defaults for absent VUI; present fields are read independently below. */
 static void vdec_fill_colorimetry(struct v4l2_pix_format_mplane *pix,
 				  u8 primaries, u32 height)
 {
@@ -1805,6 +1811,138 @@ static void vdec_fill_colorimetry(struct v4l2_pix_format_mplane *pix,
 	pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
 	pix->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
 }
+
+static void vdec_update_colorimetry(struct mso9385_vdec_ctx *ctx,
+				  const u8 *shm, u32 height)
+{
+	struct mso9385_vdec_dev *d = ctx->dev;
+	struct v4l2_pix_format_mplane *pix = &ctx->cap_pix;
+	u32 off = READ_ONCE(*(u32 *)(shm + SHM_VUI_OFF_FIELD));
+	const u8 *vui;
+
+	vdec_fill_colorimetry(pix,
+		READ_ONCE(shm[SHM_DISP_INFO_OFF + DISP_INFO_COLOUR_PRIM]), height);
+	/* HAL_HVD_EX_GetData(GET_VUI_DISP_INFO) returns a code-base offset.
+	 * Bit 29 denotes VPU internal memory, not a host DRAM pointer.
+	 */
+	if (!off || (off & BIT(29)) || off > d->pool_size - SHM_VUI_SIZE)
+		return;
+	rmb();
+	vui = d->pool_va + off;
+	if (!READ_ONCE(vui[8]))
+		return;
+	if (READ_ONCE(vui[11])) {
+		vdec_fill_colorimetry(pix, READ_ONCE(vui[12]), height);
+		switch (READ_ONCE(vui[13])) {
+		case 1:
+		case 6:
+		case 14:
+		case 15:
+			pix->xfer_func = V4L2_XFER_FUNC_709;
+			break;
+		case 7:
+			pix->xfer_func = V4L2_XFER_FUNC_SMPTE240M;
+			break;
+		case 8:
+			pix->xfer_func = V4L2_XFER_FUNC_NONE;
+			break;
+		case 13:
+			pix->xfer_func = V4L2_XFER_FUNC_SRGB;
+			break;
+		case 16:
+			pix->xfer_func = V4L2_XFER_FUNC_SMPTE2084;
+			break;
+		case 17:
+			pix->xfer_func = V4L2_XFER_FUNC_DCI_P3;
+			break;
+		case 18:
+			pix->xfer_func = V4L2_XFER_FUNC_ARIB_STD_B67;
+			break;
+		}
+		switch (READ_ONCE(vui[14])) {
+		case 1:
+			pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
+			break;
+		case 5:
+		case 6:
+			pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+			break;
+		case 7:
+			pix->ycbcr_enc = V4L2_YCBCR_ENC_SMPTE240M;
+			break;
+		case 9:
+			pix->ycbcr_enc = V4L2_YCBCR_ENC_BT2020;
+			break;
+		case 10:
+			pix->ycbcr_enc = V4L2_YCBCR_ENC_BT2020_CONST_LUM;
+			break;
+		}
+	}
+	pix->quantization = READ_ONCE(vui[10]) ? V4L2_QUANTIZATION_FULL_RANGE :
+					      V4L2_QUANTIZATION_LIM_RANGE;
+}
+
+static int vdec_get_hdr_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct mso9385_vdec_ctx *ctx = container_of(ctrl->handler,
+		struct mso9385_vdec_ctx, ctrl_hdl);
+	struct mso9385_vdec_dev *d = ctx->dev;
+	const u8 *shm = d->pool_va + vdec_shm_off(ctx->task);
+	const u8 *data;
+	u32 field, size, off;
+	int i, ret = -ENODATA;
+
+	switch (ctrl->id) {
+	case V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY:
+		field = SHM_MASTERING_OFF_FIELD;
+		size = SHM_MASTERING_SIZE;
+		break;
+	case V4L2_CID_COLORIMETRY_HDR10_CLL_INFO:
+		field = SHM_CLL_OFF_FIELD;
+		size = SHM_CLL_SIZE;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	mutex_lock(&d->hw_mutex);
+	if (!ctx->hw_started || ctx->out_fmt->is_mvd)
+		goto out;
+	off = READ_ONCE(*(u32 *)(shm + field));
+	if (!off || off > d->pool_size - size)
+		goto out;
+	rmb();
+	data = d->pool_va + off;
+	if (ctrl->id == V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY) {
+		struct v4l2_ctrl_hdr10_mastering_display *hdr =
+			ctrl->p_new.p_hdr10_mastering;
+
+		/* Firmware's aligned record differs from the packed vendor getter.
+		 * Coordinates are GBR, in the same units as the V4L2 control.
+		 */
+		hdr->max_display_mastering_luminance = get_unaligned_le32(data + 4);
+		hdr->min_display_mastering_luminance = get_unaligned_le32(data + 8);
+		for (i = 0; i < 3; i++) {
+			hdr->display_primaries_x[i] = get_unaligned_le16(data + 12 + 4 * i);
+			hdr->display_primaries_y[i] = get_unaligned_le16(data + 14 + 4 * i);
+		}
+		hdr->white_point_x = get_unaligned_le16(data + 24);
+		hdr->white_point_y = get_unaligned_le16(data + 26);
+	} else {
+		struct v4l2_ctrl_hdr10_cll_info *cll = ctrl->p_new.p_hdr10_cll;
+
+		cll->max_content_light_level = get_unaligned_le16(data + 2);
+		cll->max_pic_average_light_level = get_unaligned_le16(data + 4);
+	}
+	ret = 0;
+out:
+	mutex_unlock(&d->hw_mutex);
+	return ret;
+}
+
+static const struct v4l2_ctrl_ops vdec_ctrl_ops = {
+	.g_volatile_ctrl = vdec_get_hdr_ctrl,
+};
 
 static enum v4l2_field vdec_flags_to_field(u8 flags)
 {
@@ -2454,6 +2592,7 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 			continue;
 		}
 
+		vdec_update_colorimetry(ctx, shm, height);
 		/* Handle initial detection / dynamic resolution or depth change */
 		if (!ctx->src_parsed ||
 		    ctx->cap_pix.width != width ||
@@ -2474,9 +2613,6 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 			ctx->cap_fmt = want_fmt;
 			ctx->field = field;
 			ctx->cap_pix.field = field;
-			vdec_fill_colorimetry(&ctx->cap_pix,
-					      READ_ONCE(shm[SHM_DISP_INFO_OFF + DISP_INFO_COLOUR_PRIM]),
-					      height);
 			ctx->compose.left = 0;
 			ctx->compose.top = 0;
 			ctx->compose.width = disp_w;
@@ -3275,12 +3411,24 @@ static int vdec_open(struct file *file)
 	ctx->compose.width = ctx->cap_pix.width;
 	ctx->compose.height = ctx->cap_pix.height;
 
-	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 1);
+	v4l2_ctrl_handler_init(&ctx->ctrl_hdl, 3);
 	ctrl = v4l2_ctrl_new_std(&ctx->ctrl_hdl, NULL,
 				 V4L2_CID_MIN_BUFFERS_FOR_CAPTURE,
 				 2, 16, 1, VDEC_MIN_CAP_BUFS);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	ctrl = v4l2_ctrl_new_std_compound(&ctx->ctrl_hdl, &vdec_ctrl_ops,
+		V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY,
+		v4l2_ctrl_ptr_create(NULL), v4l2_ctrl_ptr_create(NULL),
+		v4l2_ctrl_ptr_create(NULL));
+	if (ctrl)
+		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE;
+	ctrl = v4l2_ctrl_new_std_compound(&ctx->ctrl_hdl, &vdec_ctrl_ops,
+		V4L2_CID_COLORIMETRY_HDR10_CLL_INFO,
+		v4l2_ctrl_ptr_create(NULL), v4l2_ctrl_ptr_create(NULL),
+		v4l2_ctrl_ptr_create(NULL));
+	if (ctrl)
+		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE;
 	if (ctx->ctrl_hdl.error) {
 		ret = ctx->ctrl_hdl.error;
 		goto err_ctrl;

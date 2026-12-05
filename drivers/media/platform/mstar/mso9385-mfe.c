@@ -2,9 +2,9 @@
 /*
  * MStar MSO9385 (C2P) MFE Hardware H.264 (AVC) V4L2 M2M Video Encoder Driver
  *
- * Pure register-driven hardware encoder (zero firmware) supporting NV12 ->
- * H.264 Annex-B Baseline and Main profiles up to 1920x1088 via MFE Bank 0
- * (0x1f222000) and Bank 1 (0x1f222200).
+ * Pure register-driven hardware encoder (zero firmware) supporting linear
+ * NV12/NV21 and packed YUYV/YVYU -> H.264 Annex-B Baseline and Main profiles
+ * up to 1920x1088 via MFE Bank 0 (0x1f222000) and Bank 1 (0x1f222200).
  */
 
 #include <linux/bits.h>
@@ -130,6 +130,8 @@
 
 /* MFE Bank 1 register indices (offset = idx * 4 from 0x1f222200) */
 #define MFE_B1_REG_0B		0x0b
+#define MFE_B1_REG_PACKED_L	0x12
+#define MFE_B1_REG_PACKED_H	0x13
 #define MFE_B1_REG_CABAC_BINS_L	0x30
 #define MFE_B1_REG_CABAC_BINS_H	0x31
 #define MFE_B1_REG_CABAC_BITS_L	0x32
@@ -142,6 +144,34 @@
 #define MFE_IRQ_FRAME_DONE	BIT(0)
 #define MFE_IRQ_BS_FULL		BIT(1)
 #define MFE_IRQ_ERRORS		(BIT(2) | BIT(3) | BIT(4) | BIT(5))
+
+struct mfe_fmt {
+	u32 fourcc;
+	u16 packed_cfg;
+	u16 loader_cfg;
+	u8 num_planes;
+	u8 bytes_per_pixel;
+};
+
+/* OutputSwCfg1_H264: bank 1 0x52 packed order, 0x56 linear UV order. */
+static const struct mfe_fmt mfe_formats[] = {
+	{ V4L2_PIX_FMT_NV12,  0, 0x0009, 1, 1 },
+	{ V4L2_PIX_FMT_NV12M, 0, 0x0009, 2, 1 },
+	{ V4L2_PIX_FMT_NV21,  0, 0x0019, 1, 1 },
+	{ V4L2_PIX_FMT_NV21M, 0, 0x0019, 2, 1 },
+	{ V4L2_PIX_FMT_YUYV,  0x0002, 0, 1, 2 },
+	{ V4L2_PIX_FMT_YVYU,  0x0012, 0, 1, 2 },
+};
+
+static const struct mfe_fmt *mfe_find_format(u32 fourcc)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(mfe_formats); i++)
+		if (mfe_formats[i].fourcc == fourcc)
+			return &mfe_formats[i];
+	return NULL;
+}
 
 struct mfe_dma_buf {
 	void *va;
@@ -773,6 +803,7 @@ static int mfe_program_and_fire(struct mso9385_mfe_ctx *ctx,
 				u32 dst_miu, u32 dst_avail, u32 qp)
 {
 	struct mso9385_mfe_dev *d = ctx->dev;
+	const struct mfe_fmt *fmt = mfe_find_format(ctx->src_pix.pixelformat);
 	u32 width = ctx->src_pix.width;
 	u32 height = ctx->src_pix.height;
 	u32 mb_w = width >> 4;
@@ -857,7 +888,7 @@ static int mfe_program_and_fire(struct mso9385_mfe_ctx *ctx,
 	miu_cfg = mfe0_r16(d, MFE_REG_MIU_CFG) | BIT(13);
 	mfe0_w16(d, MFE_REG_MIU_CFG, miu_cfg);
 
-	/* Current input NV12 frame (256-byte MIU0 units) */
+	/* Semi-planar input uses 256-byte units; packed input has its own port. */
 	mfe0_w16(d, MFE_REG_CUR_Y_L, (src_y_miu >> 8) & 0xffff);
 	mfe0_w16(d, MFE_REG_CUR_Y_H, (src_y_miu >> 24) & 0xff);
 	mfe0_w16(d, MFE_REG_CUR_UV_L, (src_uv_miu >> 8) & 0xffff);
@@ -906,10 +937,12 @@ static int mfe_program_and_fire(struct mso9385_mfe_ctx *ctx,
 	mfe0_w16(d, MFE_REG_CONF37, 0x0000);
 	mfe0_w16(d, MFE_REG_CONF38, 0x0000);
 
-	/* Bank 1: linear NV12 semi-planar input (YUV Loader: BIT(0) | BIT(3) = 0x0009) */
-	mfe1_w16(d, MFE_B1_REG_YUYV_CFG, 0x0000);
+	/* Packed input uses bank 1 0x12/0x13, in 16-byte-aligned byte units. */
+	mfe1_w16(d, MFE_B1_REG_PACKED_L, src_y_miu & 0xfff8);
+	mfe1_w16(d, MFE_B1_REG_PACKED_H, src_y_miu >> 16);
+	mfe1_w16(d, MFE_B1_REG_YUYV_CFG, fmt->packed_cfg);
 	mfe1_w16(d, MFE_B1_REG_0B, 0x0000);
-	mfe1_w16(d, MFE_B1_REG_NV12_CFG, 0x0009);
+	mfe1_w16(d, MFE_B1_REG_NV12_CFG, fmt->loader_cfg);
 	mfe1_w16(d, MFE_B1_REG_36, 0x0000);
 
 	/* Remaining Bank 0 H.264 registers */
@@ -1084,7 +1117,8 @@ static void mfe_device_run(void *priv)
 	if (!src_buf || !dst_buf)
 		return;
 
-	src_dma = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
+	src_dma = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0) +
+		  src_buf->vb2_buf.planes[0].data_offset;
 	dst_dma = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
 	dst_size = vb2_plane_size(&dst_buf->vb2_buf, 0);
 	dst_va = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
@@ -1093,10 +1127,13 @@ static void mfe_device_run(void *priv)
 	if (!ret)
 		ret = mfe_dma_to_miu0(d, dst_dma, &dst_miu);
 	if (ctx->src_pix.num_planes == 2) {
-		dma_addr_t uv_dma = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 1);
+		dma_addr_t uv_dma = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 1) +
+				    src_buf->vb2_buf.planes[1].data_offset;
 
 		if (!ret)
 			ret = mfe_dma_to_miu0(d, uv_dma, &src_uv_miu);
+	} else if (mfe_find_format(ctx->src_pix.pixelformat)->bytes_per_pixel == 2) {
+		src_uv_miu = src_y_miu;
 	} else {
 		src_uv_miu = src_y_miu + ctx->src_pix.plane_fmt[0].bytesperline *
 					 ctx->src_pix.height;
@@ -1209,11 +1246,15 @@ static int mfe_buf_prepare(struct vb2_buffer *vb)
 	unsigned int i;
 
 	for (i = 0; i < pix->num_planes; i++) {
-		if (vb2_plane_size(vb, i) < pix->plane_fmt[i].sizeimage)
+		u32 offset = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ?
+			     vb->planes[i].data_offset : 0;
+
+		if (offset > vb2_plane_size(vb, i) ||
+		    pix->plane_fmt[i].sizeimage > vb2_plane_size(vb, i) - offset)
 			return -EINVAL;
 		if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
 			vb2_set_plane_payload(vb, i,
-					      pix->plane_fmt[i].sizeimage);
+					      offset + pix->plane_fmt[i].sizeimage);
 		else
 			vb2_set_plane_payload(vb, i, 0);
 	}
@@ -1362,24 +1403,28 @@ static void mfe_fill_src_pix(struct v4l2_pix_format_mplane *pix)
 			MFE_MIN_WIDTH, MFE_MAX_WIDTH);
 	u32 h = clamp_t(u32, pix->height ? pix->height : MFE_DEF_HEIGHT,
 			MFE_MIN_HEIGHT, MFE_MAX_HEIGHT);
-	bool is_m = (pix->pixelformat == V4L2_PIX_FMT_NV12M);
+	const struct mfe_fmt *fmt = mfe_find_format(pix->pixelformat);
+	u32 stride, size;
 
+	if (!fmt)
+		fmt = &mfe_formats[0];
 	pix->width = ALIGN(w, 16);
 	pix->height = ALIGN(h, 16);
-	pix->pixelformat = is_m ? V4L2_PIX_FMT_NV12M : V4L2_PIX_FMT_NV12;
+	pix->pixelformat = fmt->fourcc;
 	pix->field = V4L2_FIELD_NONE;
-	if (!pix->colorspace)
-		pix->colorspace = V4L2_COLORSPACE_REC709;
-	if (is_m) {
-		pix->num_planes = 2;
-		pix->plane_fmt[0].bytesperline = pix->width;
-		pix->plane_fmt[0].sizeimage = pix->width * pix->height;
-		pix->plane_fmt[1].bytesperline = pix->width;
-		pix->plane_fmt[1].sizeimage = pix->width * pix->height / 2;
-	} else {
-		pix->num_planes = 1;
-		pix->plane_fmt[0].bytesperline = pix->width;
-		pix->plane_fmt[0].sizeimage = pix->width * pix->height * 3 / 2;
+	mso9385_vui_normalize(pix);
+	/* MFE has no separate linear-input pitch: stride follows coded width. */
+	stride = pix->width * fmt->bytes_per_pixel;
+	size = stride * pix->height;
+	pix->num_planes = fmt->num_planes;
+	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
+	pix->plane_fmt[0].bytesperline = stride;
+	pix->plane_fmt[0].sizeimage = size;
+	if (fmt->num_planes == 2) {
+		pix->plane_fmt[1].bytesperline = stride;
+		pix->plane_fmt[1].sizeimage = size / 2;
+	} else if (fmt->bytes_per_pixel == 1) {
+		pix->plane_fmt[0].sizeimage += size / 2;
 	}
 }
 
@@ -1413,16 +1458,10 @@ static int mfe_querycap(struct file *file, void *priv,
 static int mfe_enum_fmt_out(struct file *file, void *priv,
 			    struct v4l2_fmtdesc *f)
 {
-	switch (f->index) {
-	case 0:
-		f->pixelformat = V4L2_PIX_FMT_NV12;
-		return 0;
-	case 1:
-		f->pixelformat = V4L2_PIX_FMT_NV12M;
-		return 0;
-	default:
+	if (f->index >= ARRAY_SIZE(mfe_formats))
 		return -EINVAL;
-	}
+	f->pixelformat = mfe_formats[f->index].fourcc;
+	return 0;
 }
 
 static int mfe_enum_fmt_cap(struct file *file, void *priv,
@@ -1506,8 +1545,7 @@ static int mfe_enum_framesizes(struct file *file, void *priv,
 {
 	if (fsize->index != 0)
 		return -EINVAL;
-	if (fsize->pixel_format != V4L2_PIX_FMT_NV12 &&
-	    fsize->pixel_format != V4L2_PIX_FMT_NV12M &&
+	if (!mfe_find_format(fsize->pixel_format) &&
 	    fsize->pixel_format != V4L2_PIX_FMT_H264)
 		return -EINVAL;
 
