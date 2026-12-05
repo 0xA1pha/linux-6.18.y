@@ -189,7 +189,8 @@ struct mso9385_mfe_ctx {
 	s8 loop_filter_alpha;
 	s8 loop_filter_beta;
 	u32 gop_size;
-	u32 h264_level;
+	struct v4l2_ctrl *level_ctrl;
+	u8 level_idc;
 	bool prepend_spspps;
 	bool force_keyframe;
 	struct mso9385_rc rc;
@@ -359,6 +360,7 @@ static u32 h264_build_sps_pps(struct mso9385_mfe_ctx *ctx, u8 *dst, u32 dst_max)
 		level_idc = 31;
 	else if (mb_per_sec > 245760)
 		level_idc = 42;
+	level_idc = max(level_idc, ctx->level_idc);
 
 	/* Main permits CABAC; the Baseline stream also conforms to Main. */
 	bs_init(&bs);
@@ -1247,6 +1249,7 @@ static void mfe_grab_h264_controls(struct mso9385_mfe_ctx *ctx, bool grab)
 		v4l2_ctrl_grab(ctx->profile_ctrls[i], grab);
 	for (i = 0; i < ARRAY_SIZE(ctx->loop_filter_ctrls); i++)
 		v4l2_ctrl_grab(ctx->loop_filter_ctrls[i], grab);
+	v4l2_ctrl_grab(ctx->level_ctrl, grab);
 }
 
 static int mfe_start_streaming(struct vb2_queue *vq, unsigned int count)
@@ -1712,9 +1715,17 @@ static int mfe_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_BETA:
 		ctx->loop_filter_beta = ctrl->val;
 		break;
-	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
-		ctx->h264_level = ctrl->val;
+	case V4L2_CID_MPEG_VIDEO_H264_LEVEL: {
+		static const u8 level_idc[] = {
+			[V4L2_MPEG_VIDEO_H264_LEVEL_3_1] = 31,
+			[V4L2_MPEG_VIDEO_H264_LEVEL_4_0] = 40,
+			[V4L2_MPEG_VIDEO_H264_LEVEL_4_1] = 41,
+			[V4L2_MPEG_VIDEO_H264_LEVEL_4_2] = 42,
+		};
+
+		ctx->level_idc = level_idc[ctrl->val];
 		break;
+	}
 	default:
 		break;
 	}
@@ -1839,14 +1850,14 @@ static int mfe_open(struct file *file)
 		V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_ALPHA, -4, 3, 1, 0);
 	ctx->loop_filter_ctrls[2] = v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mfe_ctrl_ops,
 		V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_BETA, -4, 3, 1, 0);
-	v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mfe_ctrl_ops,
-			       V4L2_CID_MPEG_VIDEO_H264_LEVEL,
-			       V4L2_MPEG_VIDEO_H264_LEVEL_4_2,
-			       ~(BIT(V4L2_MPEG_VIDEO_H264_LEVEL_3_1) |
-				 BIT(V4L2_MPEG_VIDEO_H264_LEVEL_4_0) |
-				 BIT(V4L2_MPEG_VIDEO_H264_LEVEL_4_1) |
-				 BIT(V4L2_MPEG_VIDEO_H264_LEVEL_4_2)),
-			       V4L2_MPEG_VIDEO_H264_LEVEL_4_0);
+	/* Keep automatic level selection unless userspace raises the floor. */
+	ctx->level_ctrl = v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mfe_ctrl_ops,
+		V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_4_2,
+		~(BIT(V4L2_MPEG_VIDEO_H264_LEVEL_3_1) |
+		  BIT(V4L2_MPEG_VIDEO_H264_LEVEL_4_0) |
+		  BIT(V4L2_MPEG_VIDEO_H264_LEVEL_4_1) |
+		  BIT(V4L2_MPEG_VIDEO_H264_LEVEL_4_2)),
+		V4L2_MPEG_VIDEO_H264_LEVEL_3_1);
 	if (ctx->ctrl_hdl.error) {
 		ret = ctx->ctrl_hdl.error;
 		goto err_ctrl;

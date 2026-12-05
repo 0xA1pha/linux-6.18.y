@@ -190,6 +190,8 @@ struct mso9385_mhe_ctx {
 	u32 i_qp;
 	u32 p_qp;
 	u32 gop_size;
+	struct v4l2_ctrl *level_ctrl;
+	u8 level_idc;
 	bool prepend_vps_sps_pps;
 	bool force_keyframe;
 	struct mso9385_rc rc;
@@ -366,6 +368,7 @@ static void hevc_write_ptl(struct hevc_bs *bs, const struct mso9385_mhe_ctx *ctx
 		level_idc = 120;	/* Level 4.0 */
 	else
 		level_idc = 123;	/* Level 4.1 */
+	level_idc = max_t(u32, level_idc, ctx->level_idc);
 
 	bs_write_bits(bs, 0, 2);		/* general_profile_space = 0 */
 	bs_write_bits(bs, 0, 1);		/* general_tier_flag = 0 (Main) */
@@ -1562,10 +1565,19 @@ static int mhe_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
 		ctx->force_keyframe = true;
 		return 0;
+	case V4L2_CID_MPEG_VIDEO_HEVC_LEVEL: {
+		static const u8 level_idc[] = {
+			[V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1] = 93,
+			[V4L2_MPEG_VIDEO_HEVC_LEVEL_4] = 120,
+			[V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1] = 123,
+		};
+
+		ctx->level_idc = level_idc[ctrl->val];
+		return 0;
+	}
 	case V4L2_CID_MPEG_VIDEO_B_FRAMES:
 	case V4L2_CID_MPEG_VIDEO_HEADER_MODE:
 	case V4L2_CID_MPEG_VIDEO_HEVC_PROFILE:
-	case V4L2_CID_MPEG_VIDEO_HEVC_LEVEL:
 		return 0;
 	default:
 		return -EINVAL;
@@ -1618,13 +1630,13 @@ static int mhe_init_ctrls(struct mso9385_mhe_ctx *ctx)
 			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN,
 			       ~BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN),
 			       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
-	v4l2_ctrl_new_std_menu(hdl, &mhe_ctrl_ops,
-			       V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
-			       V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1,
-			       ~(BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1) |
-				 BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_4) |
-				 BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1)),
-			       V4L2_MPEG_VIDEO_HEVC_LEVEL_4);
+	/* Keep automatic level selection unless userspace raises the floor. */
+	ctx->level_ctrl = v4l2_ctrl_new_std_menu(hdl, &mhe_ctrl_ops,
+		V4L2_CID_MPEG_VIDEO_HEVC_LEVEL, V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1,
+		~(BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1) |
+		  BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_4) |
+		  BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1)),
+		V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1);
 
 	if (hdl->error)
 		return hdl->error;
@@ -1733,6 +1745,8 @@ static int mhe_start_streaming(struct vb2_queue *vq, unsigned int count)
 			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_QUEUED);
 		return ret;
 	}
+	if (V4L2_TYPE_IS_OUTPUT(vq->type))
+		v4l2_ctrl_grab(ctx->level_ctrl, true);
 
 	return 0;
 }
@@ -1749,6 +1763,7 @@ static void mhe_stop_streaming(struct vb2_queue *vq)
 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
 		while ((vb = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx)) != NULL)
 			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+		v4l2_ctrl_grab(ctx->level_ctrl, false);
 		mhe_free_scratch_pool(ctx);
 	} else {
 		while ((vb = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx)) != NULL)
