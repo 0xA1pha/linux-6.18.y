@@ -1421,12 +1421,9 @@ static int prof_7500_frontend_attach(struct dvb_usb_adapter *d)
 	return 0;
 }
 
-static int su3000_frontend_attach(struct dvb_usb_adapter *adap)
+static void su3000_frontend_reset(struct dvb_usb_device *d)
 {
-	struct dvb_usb_device *d = adap->dev;
 	struct dw2102_state *state = d->priv;
-
-	mutex_lock(&d->data_mutex);
 
 	state->data[0] = 0xe;
 	state->data[1] = 0x80;
@@ -1461,8 +1458,155 @@ static int su3000_frontend_attach(struct dvb_usb_adapter *adap)
 
 	if (dvb_usb_generic_rw(d, state->data, 1, state->data, 1, 0) < 0)
 		err("command 0x51 transfer failed.");
+}
+
+static int su3000_read_demod_reg(struct dvb_usb_device *d, u8 addr,
+				 u8 reg, u8 *val)
+{
+	struct dw2102_state *state = d->priv;
+
+	state->data[0] = 0x9;
+	state->data[1] = 0x1;
+	state->data[2] = 0x1;
+	state->data[3] = addr;
+	state->data[4] = reg;
+
+	if (dvb_usb_generic_rw(d, state->data, 5, state->data, 2, 0) < 0) {
+		err("i2c probe for address 0x%x failed.", addr);
+		return -EIO;
+	}
+
+	if (state->data[0] != 8) /* fail(7) or error, no device at address */
+		return -ENODEV;
+
+	if (val)
+		*val = state->data[1];
+
+	return 0;
+}
+
+static int su3000_attach_m88ds3103(struct dvb_usb_adapter *adap, int demod_addr)
+{
+	struct dvb_usb_device *d = adap->dev;
+	struct dw2102_state *state = d->priv;
+	struct i2c_adapter *i2c_adapter;
+	struct i2c_client *client;
+	struct i2c_board_info board_info;
+	struct m88ds3103_platform_data m88ds3103_pdata = {};
+	struct ts2020_config ts2020_config = {};
+
+	/* attach demod */
+	m88ds3103_pdata.clk = 27000000;
+	m88ds3103_pdata.i2c_wr_max = 33;
+	m88ds3103_pdata.ts_mode = M88DS3103_TS_CI;
+	m88ds3103_pdata.ts_clk = 16000;
+	m88ds3103_pdata.ts_clk_pol = 0;
+	m88ds3103_pdata.spec_inv = 0;
+	m88ds3103_pdata.agc = 0x99;
+	m88ds3103_pdata.agc_inv = 0;
+	m88ds3103_pdata.clk_out = M88DS3103_CLOCK_OUT_ENABLED;
+	m88ds3103_pdata.envelope_mode = 0;
+	m88ds3103_pdata.lnb_hv_pol = 1;
+	m88ds3103_pdata.lnb_en_pol = 0;
+	memset(&board_info, 0, sizeof(board_info));
+	if (demod_addr == 0x6a)
+		strscpy(board_info.type, "m88ds3103b", I2C_NAME_SIZE);
+	else
+		strscpy(board_info.type, "m88ds3103", I2C_NAME_SIZE);
+	board_info.addr = demod_addr;
+	board_info.platform_data = &m88ds3103_pdata;
+	request_module("m88ds3103");
+	client = i2c_new_client_device(&d->i2c_adap, &board_info);
+	if (!i2c_client_has_driver(client)) {
+		if (!IS_ERR(client))
+			i2c_unregister_device(client);
+		return -ENODEV;
+	}
+	if (!try_module_get(client->dev.driver->owner)) {
+		i2c_unregister_device(client);
+		return -ENODEV;
+	}
+	adap->fe_adap[0].fe = m88ds3103_pdata.get_dvb_frontend(client);
+	i2c_adapter = m88ds3103_pdata.get_i2c_adapter(client);
+
+	state->i2c_client_demod = client;
+
+	/* attach tuner */
+	ts2020_config.fe = adap->fe_adap[0].fe;
+	memset(&board_info, 0, sizeof(board_info));
+	strscpy(board_info.type, "ts2022", I2C_NAME_SIZE);
+	board_info.addr = 0x60;
+	board_info.platform_data = &ts2020_config;
+	request_module("ts2020");
+	client = i2c_new_client_device(i2c_adapter, &board_info);
+
+	if (!i2c_client_has_driver(client)) {
+		if (!IS_ERR(client))
+			i2c_unregister_device(client);
+		goto err_demod;
+	}
+
+	if (!try_module_get(client->dev.driver->owner)) {
+		i2c_unregister_device(client);
+		goto err_demod;
+	}
+
+	/* delegate signal strength measurement to tuner */
+	adap->fe_adap[0].fe->ops.read_signal_strength =
+			adap->fe_adap[0].fe->ops.tuner_ops.get_rf_strength;
+
+	state->i2c_client_tuner = client;
+
+	/* hook fe: need to resync the slave fifo when signal locks */
+	state->fe_read_status = adap->fe_adap[0].fe->ops.read_status;
+	adap->fe_adap[0].fe->ops.read_status = tt_s2_4600_read_status;
+
+	state->last_lock = 0;
+
+	return 0;
+
+err_demod:
+	module_put(state->i2c_client_demod->dev.driver->owner);
+	i2c_unregister_device(state->i2c_client_demod);
+	state->i2c_client_demod = NULL;
+	adap->fe_adap[0].fe = NULL;
+	return -ENODEV;
+}
+
+static int su3000_frontend_attach(struct dvb_usb_adapter *adap)
+{
+	struct dvb_usb_device *d = adap->dev;
+	u8 chip_id, ver_lo, ver_hi;
+	int demod_addr = -1;
+
+	mutex_lock(&d->data_mutex);
+
+	su3000_frontend_reset(d);
+
+	/*
+	 * Newer hardware revisions (e.g. Geniatech HDStar v3.0) reuse the
+	 * SU3000 USB ID but replace M88DS3000 (chip version 0.192 / 0xc0)
+	 * with M88DS3002B/M88DS3103 (chip version 0.208 / 0xd0) or
+	 * M88DS3103B (at I2C address 0x6a). Both M88DS3000 and M88DS3103
+	 * share chip ID 0xe0 in register 0x00, so check registers 0x01/0x02
+	 * to select the right demodulator driver.
+	 */
+	if (!su3000_read_demod_reg(d, 0x68, 0x00, &chip_id)) {
+		if ((chip_id & 0xfe) == 0xe0 &&
+		    !su3000_read_demod_reg(d, 0x68, 0x01, &ver_lo) &&
+		    !su3000_read_demod_reg(d, 0x68, 0x02, &ver_hi) &&
+		    ver_hi == 0x00 && ver_lo == 0xd0)
+			demod_addr = 0x68;
+	} else if (!su3000_read_demod_reg(d, 0x69, 0x00, NULL)) {
+		demod_addr = 0x69;
+	} else if (!su3000_read_demod_reg(d, 0x6a, 0x00, NULL)) {
+		demod_addr = 0x6a;
+	}
 
 	mutex_unlock(&d->data_mutex);
+
+	if (demod_addr >= 0)
+		return su3000_attach_m88ds3103(adap, demod_addr);
 
 	adap->fe_adap[0].fe = dvb_attach(ds3000_attach, &su3000_ds3000_config,
 					 &d->i2c_adap);
@@ -1570,83 +1714,22 @@ static int m88rs2000_frontend_attach(struct dvb_usb_adapter *adap)
 	return -EIO;
 }
 
-static int tt_s2_4600_frontend_attach_probe_demod(struct dvb_usb_device *d,
-						  const int probe_addr)
-{
-	struct dw2102_state *state = d->priv;
-
-	state->data[0] = 0x9;
-	state->data[1] = 0x1;
-	state->data[2] = 0x1;
-	state->data[3] = probe_addr;
-	state->data[4] = 0x0;
-
-	if (dvb_usb_generic_rw(d, state->data, 5, state->data, 2, 0) < 0) {
-		err("i2c probe for address 0x%x failed.", probe_addr);
-		return 0;
-	}
-
-	if (state->data[0] != 8) /* fail(7) or error, no device at address */
-		return 0;
-
-	/* probing successful */
-	return 1;
-}
-
 static int tt_s2_4600_frontend_attach(struct dvb_usb_adapter *adap)
 {
 	struct dvb_usb_device *d = adap->dev;
-	struct dw2102_state *state = d->priv;
-	struct i2c_adapter *i2c_adapter;
-	struct i2c_client *client;
-	struct i2c_board_info board_info;
-	struct m88ds3103_platform_data m88ds3103_pdata = {};
-	struct ts2020_config ts2020_config = {};
 	int demod_addr;
 
 	mutex_lock(&d->data_mutex);
 
-	state->data[0] = 0xe;
-	state->data[1] = 0x80;
-	state->data[2] = 0x0;
-
-	if (dvb_usb_generic_rw(d, state->data, 3, state->data, 1, 0) < 0)
-		err("command 0x0e transfer failed.");
-
-	state->data[0] = 0xe;
-	state->data[1] = 0x02;
-	state->data[2] = 1;
-
-	if (dvb_usb_generic_rw(d, state->data, 3, state->data, 1, 0) < 0)
-		err("command 0x0e transfer failed.");
-	msleep(300);
-
-	state->data[0] = 0xe;
-	state->data[1] = 0x83;
-	state->data[2] = 0;
-
-	if (dvb_usb_generic_rw(d, state->data, 3, state->data, 1, 0) < 0)
-		err("command 0x0e transfer failed.");
-
-	state->data[0] = 0xe;
-	state->data[1] = 0x83;
-	state->data[2] = 1;
-
-	if (dvb_usb_generic_rw(d, state->data, 3, state->data, 1, 0) < 0)
-		err("command 0x0e transfer failed.");
-
-	state->data[0] = 0x51;
-
-	if (dvb_usb_generic_rw(d, state->data, 1, state->data, 1, 0) < 0)
-		err("command 0x51 transfer failed.");
+	su3000_frontend_reset(d);
 
 	/* probe for demodulator i2c address */
 	demod_addr = -1;
-	if (tt_s2_4600_frontend_attach_probe_demod(d, 0x68))
+	if (!su3000_read_demod_reg(d, 0x68, 0x00, NULL))
 		demod_addr = 0x68;
-	else if (tt_s2_4600_frontend_attach_probe_demod(d, 0x69))
+	else if (!su3000_read_demod_reg(d, 0x69, 0x00, NULL))
 		demod_addr = 0x69;
-	else if (tt_s2_4600_frontend_attach_probe_demod(d, 0x6a))
+	else if (!su3000_read_demod_reg(d, 0x6a, 0x00, NULL))
 		demod_addr = 0x6a;
 
 	mutex_unlock(&d->data_mutex);
@@ -1656,72 +1739,7 @@ static int tt_s2_4600_frontend_attach(struct dvb_usb_adapter *adap)
 		return -ENODEV;
 	}
 
-	/* attach demod */
-	m88ds3103_pdata.clk = 27000000;
-	m88ds3103_pdata.i2c_wr_max = 33;
-	m88ds3103_pdata.ts_mode = M88DS3103_TS_CI;
-	m88ds3103_pdata.ts_clk = 16000;
-	m88ds3103_pdata.ts_clk_pol = 0;
-	m88ds3103_pdata.spec_inv = 0;
-	m88ds3103_pdata.agc = 0x99;
-	m88ds3103_pdata.agc_inv = 0;
-	m88ds3103_pdata.clk_out = M88DS3103_CLOCK_OUT_ENABLED;
-	m88ds3103_pdata.envelope_mode = 0;
-	m88ds3103_pdata.lnb_hv_pol = 1;
-	m88ds3103_pdata.lnb_en_pol = 0;
-	memset(&board_info, 0, sizeof(board_info));
-	if (demod_addr == 0x6a)
-		strscpy(board_info.type, "m88ds3103b", I2C_NAME_SIZE);
-	else
-		strscpy(board_info.type, "m88ds3103", I2C_NAME_SIZE);
-	board_info.addr = demod_addr;
-	board_info.platform_data = &m88ds3103_pdata;
-	request_module("m88ds3103");
-	client = i2c_new_client_device(&d->i2c_adap, &board_info);
-	if (!i2c_client_has_driver(client))
-		return -ENODEV;
-	if (!try_module_get(client->dev.driver->owner)) {
-		i2c_unregister_device(client);
-		return -ENODEV;
-	}
-	adap->fe_adap[0].fe = m88ds3103_pdata.get_dvb_frontend(client);
-	i2c_adapter = m88ds3103_pdata.get_i2c_adapter(client);
-
-	state->i2c_client_demod = client;
-
-	/* attach tuner */
-	ts2020_config.fe = adap->fe_adap[0].fe;
-	memset(&board_info, 0, sizeof(board_info));
-	strscpy(board_info.type, "ts2022", I2C_NAME_SIZE);
-	board_info.addr = 0x60;
-	board_info.platform_data = &ts2020_config;
-	request_module("ts2020");
-	client = i2c_new_client_device(i2c_adapter, &board_info);
-
-	if (!i2c_client_has_driver(client)) {
-		dvb_frontend_detach(adap->fe_adap[0].fe);
-		return -ENODEV;
-	}
-
-	if (!try_module_get(client->dev.driver->owner)) {
-		i2c_unregister_device(client);
-		dvb_frontend_detach(adap->fe_adap[0].fe);
-		return -ENODEV;
-	}
-
-	/* delegate signal strength measurement to tuner */
-	adap->fe_adap[0].fe->ops.read_signal_strength =
-			adap->fe_adap[0].fe->ops.tuner_ops.get_rf_strength;
-
-	state->i2c_client_tuner = client;
-
-	/* hook fe: need to resync the slave fifo when signal locks */
-	state->fe_read_status = adap->fe_adap[0].fe->ops.read_status;
-	adap->fe_adap[0].fe->ops.read_status = tt_s2_4600_read_status;
-
-	state->last_lock = 0;
-
-	return 0;
+	return su3000_attach_m88ds3103(adap, demod_addr);
 }
 
 static int dw2102_tuner_attach(struct dvb_usb_adapter *adap)
