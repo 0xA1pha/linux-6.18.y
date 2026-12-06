@@ -1080,7 +1080,7 @@ static int tt_s2_4600_read_status(struct dvb_frontend *fe,
 	ret = st->fe_read_status(fe, status);
 
 	/* resync slave fifo when signal change from unlock to lock */
-	if ((*status & FE_HAS_LOCK) && (!st->last_lock))
+	if ((*status & FE_HAS_LOCK) && !st->last_lock && d->feedcount > 0)
 		su3000_streaming_ctrl(d, 1);
 
 	st->last_lock = (*status & FE_HAS_LOCK) ? 1 : 0;
