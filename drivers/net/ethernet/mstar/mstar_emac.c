@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
+#include <linux/hex.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/mdio.h>
@@ -296,6 +297,29 @@ static int mstar_emac_mdio_write(struct mii_bus *bus, int phy_addr, int regnum, 
 	udelay(1);
 
 	return 0;
+}
+
+static bool mstar_emac_get_bootargs_mac(u8 *mac)
+{
+	struct device_node *chosen;
+	const char *bootargs, *p;
+	bool ok = false;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		return false;
+
+	if (!of_property_read_string(chosen, "bootargs", &bootargs)) {
+		p = strstr(bootargs, "androidboot.mac=");
+		if (p) {
+			p += strlen("androidboot.mac=");
+			if (mac_pton(p, mac) && is_valid_ether_addr(mac))
+				ok = true;
+		}
+	}
+
+	of_node_put(chosen);
+	return ok;
 }
 
 static void mstar_emac_read_mac_addr(struct mstar_emac_priv *priv, u8 *mac)
@@ -702,11 +726,15 @@ static int mstar_emac_probe(struct platform_device *pdev)
 	if (ret) {
 		u8 hw_mac[ETH_ALEN];
 
-		mstar_emac_read_mac_addr(priv, hw_mac);
-		if (is_valid_ether_addr(hw_mac))
+		if (mstar_emac_get_bootargs_mac(hw_mac)) {
 			eth_hw_addr_set(ndev, hw_mac);
-		else
-			eth_hw_addr_random(ndev);
+		} else {
+			mstar_emac_read_mac_addr(priv, hw_mac);
+			if (is_valid_ether_addr(hw_mac))
+				eth_hw_addr_set(ndev, hw_mac);
+			else
+				eth_hw_addr_random(ndev);
+		}
 	}
 
 	priv->mii_bus = devm_mdiobus_alloc(&pdev->dev);

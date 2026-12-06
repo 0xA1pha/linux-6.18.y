@@ -22,7 +22,7 @@
 
 	chosen {
 		stdout-path = "serial0";
-		bootargs = "console=tty1 console=ttyS0,115200n8 earlycon root=/dev/mmcblk0p5 rootfstype=ext4 rw rootwait";
+		bootargs = "console=tty1 console=ttyS0,115200n8 earlycon root=PARTLABEL=rootfs rootfstype=ext4 rw rootwait";
 	};
 
 	/*
