@@ -654,15 +654,6 @@ struct ehci_tt {
 
 /*-------------------------------------------------------------------------*/
 
-#ifdef CONFIG_USB_EHCI_ROOT_HUB_TT
-
-/*
- * Some EHCI controllers have a Transaction Translator built into the
- * root hub. This is a non-standard feature.  Each controller will need
- * to add code to the following inline functions, and call them as
- * needed (mostly in root hub code).
- */
-
 #ifdef CONFIG_USB_EHCI_MSTAR
 static inline void __iomem *mstar_ehci_riu_addr(const void __iomem *regs)
 {
@@ -722,6 +713,17 @@ static inline void ehci_mstar_flush(const struct ehci_hcd *ehci)
 		mstar_flush_miu_pipe();
 #endif
 }
+
+/*-------------------------------------------------------------------------*/
+
+#ifdef CONFIG_USB_EHCI_ROOT_HUB_TT
+
+/*
+ * Some EHCI controllers have a Transaction Translator built into the
+ * root hub. This is a non-standard feature.  Each controller will need
+ * to add code to the following inline functions, and call them as
+ * needed (mostly in root hub code).
+ */
 
 #define	ehci_is_TDI(e)			(ehci_to_hcd(e)->has_tt)
 
