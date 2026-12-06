@@ -2621,6 +2621,23 @@ static void dw2102_disconnect(struct usb_interface *intf)
 	struct dw2102_state *st = d->priv;
 	struct i2c_client *client;
 
+	/*
+	 * Unregister and detach any frontend owned by an I2C client before
+	 * unregistering the demodulator I2C device, which frees the
+	 * dvb_frontend structure.
+	 */
+	if ((st->i2c_client_demod || st->i2c_client_tuner) &&
+	    d->num_adapters_initialized > 0) {
+		struct dvb_usb_adapter *adap = &d->adapter[0];
+
+		if (adap->num_frontends_initialized > 0 &&
+		    adap->fe_adap[0].fe) {
+			dvb_unregister_frontend(adap->fe_adap[0].fe);
+			dvb_frontend_detach(adap->fe_adap[0].fe);
+			adap->fe_adap[0].fe = NULL;
+		}
+	}
+
 	/* remove I2C client for tuner */
 	client = st->i2c_client_tuner;
 	if (client) {
