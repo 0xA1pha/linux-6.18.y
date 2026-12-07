@@ -216,6 +216,7 @@ static const struct hisi_gate_clock gk6323_gate_clks[] = {
  * so those gates deliberately have no invented fixed-rate parent.
  */
 static const struct hisi_gate_clock mv310_gate_clks[] = {
+	{ HI3798MV310_ADAC_CLK, "mv310_adac", NULL, 0, 0x114, 0, 0 },
 	{ HI3798MV310_AIAO_CLK, "mv310_aiao", "mv310_aiao_mux",
 	  CLK_SET_RATE_PARENT, 0x118, 0, 0 },
 	{ HI3798MV310_MMC0_BIU, "mv310_mmc0_biu", NULL, 0, 0xa0, 0, 0 },
@@ -419,13 +420,10 @@ static int mv310_gpu_set_rate(struct clk_hw *hw, unsigned long rate,
 		return -EINVAL;
 	spin_lock_irqsave(&hisi_clk_lock, flags);
 	value = (readl(gpu->base + 0x124) & ~7U) | i;
-	/* GK6323 latches the new selector on a rising SW clock-select load. */
-	if (gpu->gk6323) {
-		value = (value | BIT(9)) & ~BIT(10);
-		writel(value, gpu->base + 0x124);
-		value |= BIT(10);
-	}
+	/* Both MV310 and GK6323 latch the new selector on a rising BIT(10) load. */
+	value = (value | BIT(9)) & ~BIT(10);
 	writel(value, gpu->base + 0x124);
+	writel(value | BIT(10), gpu->base + 0x124);
 	value = readl(gpu->base + 0x124) & 7;
 	if (value != i) {
 		/* CCF ignores set_rate errors: stop before OPP can lower voltage. */
