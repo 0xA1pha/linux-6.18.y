@@ -6,6 +6,7 @@
  * drv_demux_func.c for Hi3798CV200.
  */
 
+#include <linux/arm-smccc.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/clk.h>
@@ -149,6 +150,39 @@ struct histb_ca_pid {
 
 #define HISTB_CA_SET_PID	_IOW('o', 135, struct histb_ca_pid)
 
+/* Secure (encrypted) CW descriptor for ADVCA hardware. */
+struct histb_ca_descr_enc {
+	u32 index;
+	u32 parity;
+	u8 cw[8];
+	u32 ca_type;
+	u32 keyladder_level;
+	u32 encrypted;
+};
+
+#define HISTB_CA_SET_DESCR_ENC	_IOW('o', 136, struct histb_ca_descr_enc)
+
+/* 16-byte smartcard session key (SK) loaded into the ADVCA key ladder. */
+struct histb_ca_sk {
+	u8 sk[16];
+};
+
+#define HISTB_CA_SET_SK		_IOW('o', 137, struct histb_ca_sk)
+
+/*
+ * ADVCA key-ladder and secure key-group SiP SMC service (EL3):
+ *   cmd 1: load 16-byte session key in a3..a6; returns status in a0 (low 4
+ *          bits nonzero on error) and CW_SECURE_FLAG readback in a1.
+ *   cmd 2: decrypt 8-byte cipher CW (a3..a4, zero-padded in a5..a6) into
+ *          demux key group key_addr = slot * 2 + parity (a2).
+ *   cmd 3: clear secure key group (a2 = slot, a3 = HISTB_ADVCA_CLEAR_MAGIC).
+ */
+#define HISTB_ADVCA_SIP		0xc200a001UL
+#define HISTB_ADVCA_CMD_SK	1
+#define HISTB_ADVCA_CMD_CW	2
+#define HISTB_ADVCA_CMD_CLEAR	3
+#define HISTB_ADVCA_CLEAR_MAGIC	0x434c5247U	/* "CLRG" */
+
 #define HISTB_REC_BUF_SET(id)		(0x8400 + (id) * 4)
 #define HISTB_DMX_REC_SET(id)		(0x84d0 + (id) * 4)
 #define HISTB_REC_BUF_ID			GENMASK(7, 0)
@@ -273,6 +307,7 @@ struct histb_dmx_input {
 	s8 ca_slot_hw[HISTB_DMX_CA_SLOTS];
 	u8 ca_cw[HISTB_DMX_CA_SLOTS][2][8];
 	bool ca_cw_valid[HISTB_DMX_CA_SLOTS][2];
+	bool ca_cw_encrypted[HISTB_DMX_CA_SLOTS][2];
 
 	struct histb_ts_buffer buffers[HISTB_TS_BLOCK_COUNT];
 	struct histb_fq_desc *fq_desc;
@@ -351,6 +386,9 @@ struct histb_dmx {
 	struct mutex ca_lock; /* Serializes PID channels and clear-CW slots. */
 	struct histb_dmx_channel channels[HISTB_DMX_HW_CHANNELS];
 	DECLARE_BITMAP(ca_slots, HISTB_DMX_CA_SLOTS);
+	pid_t ca_owner; /* tgid allowed to hold CA nodes when exclusive. */
+	pid_t ca_reject_logged;
+	bool sec_flag_logged;
 	u32 ca_info;
 	bool normal_csa2;
 	u32 irq_pending;
@@ -378,6 +416,11 @@ static void histb_dmx_put_context(void *data)
 }
 
 DVB_DEFINE_MOD_OPT_ADAPTER_NR(adapter_nr);
+
+static bool ca_exclusive = true;
+module_param(ca_exclusive, bool, 0644);
+MODULE_PARM_DESC(ca_exclusive,
+		 "Restrict CA device access to a single process (default: 1)");
 
 static void histb_dmx_update_bits(struct histb_dmx *dmx, u32 offset,
 				  u32 mask, u32 value)
@@ -443,13 +486,77 @@ static void histb_dmx_write_cw_locked(struct histb_dmx *dmx,
 	readl(dmx->regs + HISTB_DMX_CW_DATA);
 }
 
+static int histb_dmx_advca_load_sk(const u8 sk[16], u32 *secure_flag)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(HISTB_ADVCA_SIP, HISTB_ADVCA_CMD_SK, 0,
+		      get_unaligned_le32(sk), get_unaligned_le32(sk + 4),
+		      get_unaligned_le32(sk + 8), get_unaligned_le32(sk + 12),
+		      0, &res);
+	if ((long)res.a0 < 0)
+		return (long)res.a0 == SMCCC_RET_NOT_SUPPORTED ? -EOPNOTSUPP : -EIO;
+	if (secure_flag)
+		*secure_flag = (u32)res.a1;
+	return (res.a0 & 0xf) ? -EIO : 0;
+}
+
+static int histb_dmx_advca_clear_group(unsigned int slot)
+{
+	struct arm_smccc_res res;
+
+	if (slot >= HISTB_DMX_CA_SLOTS)
+		return -EINVAL;
+
+	arm_smccc_smc(HISTB_ADVCA_SIP, HISTB_ADVCA_CMD_CLEAR, slot,
+		      HISTB_ADVCA_CLEAR_MAGIC, 0, 0, 0, 0, &res);
+	return (long)res.a0 < 0 ? (long)res.a0 : 0;
+}
+
+static int histb_dmx_write_cw_enc_locked(unsigned int slot,
+					 unsigned int parity, const u8 cw[8])
+{
+	struct arm_smccc_res res;
+
+	if (slot >= HISTB_DMX_CA_SLOTS || parity > 1)
+		return -EINVAL;
+
+	arm_smccc_smc(HISTB_ADVCA_SIP, HISTB_ADVCA_CMD_CW,
+		      slot * 2 + parity,
+		      get_unaligned_le32(cw), get_unaligned_le32(cw + 4),
+		      0, 0, 0, &res);
+	if ((long)res.a0 < 0)
+		return (long)res.a0 == SMCCC_RET_NOT_SUPPORTED ? -EOPNOTSUPP : -EIO;
+	return (res.a0 & 0xf) ? -EIO : 0;
+}
+
 static void histb_dmx_clear_cw_locked(struct histb_dmx *dmx,
 				      unsigned int slot)
 {
 	static const u8 zero_cw[8];
 
+	/* Clear both plain key RAM and (when armed) secure ADVCA key RAM. */
 	histb_dmx_write_cw_locked(dmx, slot, 0, zero_cw);
 	histb_dmx_write_cw_locked(dmx, slot, 1, zero_cw);
+	histb_dmx_advca_clear_group(slot);
+}
+
+static void histb_dmx_replay_cw_locked(struct histb_dmx *dmx,
+				       struct histb_dmx_input *input,
+				       unsigned int index, unsigned int slot)
+{
+	unsigned int parity;
+
+	for (parity = 0; parity < 2; parity++) {
+		if (!input->ca_cw_valid[index][parity])
+			continue;
+		if (input->ca_cw_encrypted[index][parity])
+			histb_dmx_write_cw_enc_locked(slot, parity,
+						      input->ca_cw[index][parity]);
+		else
+			histb_dmx_write_cw_locked(dmx, slot, parity,
+						  input->ca_cw[index][parity]);
+	}
 }
 
 static int histb_dmx_alloc_ca_slot_locked(struct histb_dmx_input *input,
@@ -463,7 +570,15 @@ static int histb_dmx_alloc_ca_slot_locked(struct histb_dmx_input *input,
 	if (input->ca_slot_hw[index] >= 0)
 		return input->ca_slot_hw[index];
 
-	slot = find_first_zero_bit(dmx->ca_slots, HISTB_DMX_CA_SLOTS);
+	/*
+	 * Prefer a 1:1 index -> hardware key-group mapping when free so
+	 * callers can keep stable per-adapter key groups without pre-reserving
+	 * slots in userspace; fall back to the first free slot on contention.
+	 */
+	if (!test_bit(index, dmx->ca_slots))
+		slot = index;
+	else
+		slot = find_first_zero_bit(dmx->ca_slots, HISTB_DMX_CA_SLOTS);
 	if (slot == HISTB_DMX_CA_SLOTS)
 		return -ENOSPC;
 
@@ -472,12 +587,7 @@ static int histb_dmx_alloc_ca_slot_locked(struct histb_dmx_input *input,
 	histb_dmx_clear_cw_locked(dmx, slot);
 	/* The original normal CSA2 API defaults to OPEN (48-bit) entropy. */
 	histb_dmx_update_bits(dmx, HISTB_DMX_CA_ENTROPY, BIT(slot), 0);
-	if (input->ca_cw_valid[index][0])
-		histb_dmx_write_cw_locked(dmx, slot, 0,
-					  input->ca_cw[index][0]);
-	if (input->ca_cw_valid[index][1])
-		histb_dmx_write_cw_locked(dmx, slot, 1,
-					  input->ca_cw[index][1]);
+	histb_dmx_replay_cw_locked(dmx, input, index, slot);
 
 	return slot;
 }
@@ -686,6 +796,7 @@ static void histb_dmx_reset_ca_locked(struct histb_dmx_input *input)
 	memset(input->ca_pid_slot, -1, sizeof(input->ca_pid_slot));
 	memset(input->ca_cw, 0, sizeof(input->ca_cw));
 	memset(input->ca_cw_valid, 0, sizeof(input->ca_cw_valid));
+	memset(input->ca_cw_encrypted, 0, sizeof(input->ca_cw_encrypted));
 	for (index = 0; index < HISTB_DMX_CA_SLOTS; index++)
 		histb_dmx_release_ca_slot_locked(input, index);
 }
@@ -738,7 +849,8 @@ static int histb_dmx_ca_set_pid_locked(struct histb_dmx_input *input,
 	if (old_index >= 0 && old_index != ca_pid->index)
 		histb_dmx_release_ca_slot_locked(input, old_index);
 
-	return 0;
+	/* Return the allocated hardware key-group slot when binding a PID. */
+	return ca_pid->index >= 0 ? slot : 0;
 }
 
 static int histb_dmx_ca_ioctl(struct file *file, unsigned int cmd, void *arg)
@@ -803,8 +915,63 @@ static int histb_dmx_ca_ioctl(struct file *file, unsigned int cmd, void *arg)
 			memcpy(input->ca_cw[descr->index][descr->parity],
 			       descr->cw, sizeof(descr->cw));
 			input->ca_cw_valid[descr->index][descr->parity] = true;
+			input->ca_cw_encrypted[descr->index][descr->parity] = false;
 		}
 unlock_descr:
+		mutex_unlock(&dmx->ca_lock);
+		break;
+	}
+	case HISTB_CA_SET_DESCR_ENC: {
+		const struct histb_ca_descr_enc *descr = arg;
+		int slot;
+
+		if (descr->index >= HISTB_DMX_CA_SLOTS || descr->parity > 1)
+			return -EINVAL;
+
+		mutex_lock(&dmx->ca_lock);
+		if (dmx->removed) {
+			ret = -ENODEV;
+			goto unlock_descr_enc;
+		}
+		slot = histb_dmx_alloc_ca_slot_locked(input, descr->index);
+		if (slot < 0)
+			ret = slot;
+		else if (descr->encrypted)
+			ret = histb_dmx_write_cw_enc_locked(slot, descr->parity,
+							    descr->cw);
+		else
+			histb_dmx_write_cw_locked(dmx, slot, descr->parity,
+						  descr->cw);
+		if (!ret) {
+			memcpy(input->ca_cw[descr->index][descr->parity],
+			       descr->cw, sizeof(descr->cw));
+			input->ca_cw_valid[descr->index][descr->parity] = true;
+			input->ca_cw_encrypted[descr->index][descr->parity] =
+				!!descr->encrypted;
+		}
+unlock_descr_enc:
+		mutex_unlock(&dmx->ca_lock);
+		break;
+	}
+	case HISTB_CA_SET_SK: {
+		const struct histb_ca_sk *sk = arg;
+		u32 secure_flag = 0;
+
+		mutex_lock(&dmx->ca_lock);
+		if (dmx->removed) {
+			ret = -ENODEV;
+		} else {
+			ret = histb_dmx_advca_load_sk(sk->sk, &secure_flag);
+			if (!ret && secure_flag != 0xffffffffU) {
+				dev_warn(dmx->dev,
+					 "ADVCA CW_SECURE_FLAG=0x%08x (expected 0xffffffff)\n",
+					 secure_flag);
+			} else if (!ret && !dmx->sec_flag_logged) {
+				dmx->sec_flag_logged = true;
+				dev_info(dmx->dev,
+					 "ADVCA key ladder armed (CW_SECURE_FLAG=0xffffffff)\n");
+			}
+		}
 		mutex_unlock(&dmx->ca_lock);
 		break;
 	}
@@ -827,6 +994,18 @@ unlock_descr:
 	}
 
 	return ret;
+}
+
+static unsigned int histb_dmx_ca_refs_locked(struct histb_dmx *dmx)
+{
+	unsigned int port;
+	unsigned int total = 0;
+
+	for (port = 0; port < HISTB_DMX_MAX_INPUTS; port++)
+		if (dmx->inputs[port].dmx)
+			total += dmx->inputs[port].ca_open_count;
+
+	return total;
 }
 
 static int histb_dmx_ca_release(struct inode *inode, struct file *file)
@@ -854,6 +1033,10 @@ static int histb_dmx_ca_release(struct inode *inode, struct file *file)
 		if (input->running)
 			histb_dmx_update_stream_mode_locked(input);
 	}
+	if (!histb_dmx_ca_refs_locked(dmx)) {
+		dmx->ca_owner = 0;
+		dmx->ca_reject_logged = 0;
+	}
 unlock:
 	mutex_unlock(&dmx->ca_lock);
 	mutex_unlock(&input->lock);
@@ -868,6 +1051,7 @@ static int histb_dmx_ca_open(struct inode *inode, struct file *file)
 	struct dvb_device *dvbdev;
 	struct histb_dmx_input *input;
 	struct histb_dmx *dmx;
+	pid_t tgid;
 	int ret;
 
 	dvbdev = file->private_data;
@@ -875,14 +1059,29 @@ static int histb_dmx_ca_open(struct inode *inode, struct file *file)
 		return -ENODEV;
 	input = dvbdev->priv;
 	dmx = input->dmx;
+	tgid = task_tgid_nr(current);
 
+	/*
+	 * Check exclusivity before dvb_generic_open(): dvb_device_open() puts
+	 * dvbdev on open failure, so rejecting early avoids any rollback put.
+	 */
 	mutex_lock(&dmx->ca_lock);
 	if (dmx->removed) {
 		ret = -ENODEV;
+	} else if (ca_exclusive && dmx->ca_owner && dmx->ca_owner != tgid) {
+		if (dmx->ca_reject_logged != tgid) {
+			dmx->ca_reject_logged = tgid;
+			dev_info(dmx->dev,
+				 "CA open rejected for pid %d (owned by pid %d)\n",
+				 tgid, dmx->ca_owner);
+		}
+		ret = -EBUSY;
 	} else {
 		ret = dvb_generic_open(inode, file);
 		if (!ret) {
 			kref_get(&dmx->ref);
+			if (ca_exclusive && !dmx->ca_owner)
+				dmx->ca_owner = tgid;
 			input->ca_open_count++;
 		}
 	}
@@ -1512,6 +1711,28 @@ static void histb_dmx_start_stream(struct histb_dmx_input *input)
 			      BIT(input->fq_id));
 	histb_dmx_update_bits(dmx, HISTB_OQ_ENABLE0, bit, bit);
 
+	/*
+	 * Enabling FQ/OQ reloads the PID table and resets PID_CTRL.CW_INDEX to
+	 * 0 while keeping DESCRAMBLE set. Re-apply CA slot bindings for active
+	 * channels on this input so multi-tuner hardware descrambling uses the
+	 * intended key groups.
+	 */
+	{
+		unsigned int id;
+
+		for (id = 0; id < HISTB_DMX_HW_CHANNELS; id++) {
+			struct histb_dmx_channel *ch = &dmx->channels[id];
+			int idx, slot;
+
+			if (!ch->used || ch->input != input->port)
+				continue;
+			idx = input->ca_pid_slot[ch->pid];
+			slot = idx >= 0 ? input->ca_slot_hw[idx] : -1;
+			if (slot >= 0)
+				histb_dmx_set_channel_ca_locked(input, id, slot);
+		}
+	}
+
 	histb_dmx_set_dummy_sync(input, true);
 }
 
@@ -1879,12 +2100,34 @@ static int histb_dmx_stop_feed(struct dvb_demux_feed *feed)
 	return ret;
 }
 
+/*
+ * HiPVRV200 hardware descrambling decrypts TS payloads without clearing the
+ * transport_scrambling_control bits (byte 3 bits 7:6) in the TS header.
+ * Clear SC only when hardware descrambling (DESCRAM_TS) is active so
+ * downstream consumers (e.g. TVHeadend) see cleartext packets, while leaving
+ * SC intact in SCRAM_TS/ALL_TS pass-through mode for software descrambling.
+ */
+static void histb_dmx_clear_sc(u8 *p, u32 len)
+{
+	u32 i;
+
+	for (i = 0; i + HISTB_TS_PACKET_SIZE <= len; i += HISTB_TS_PACKET_SIZE) {
+		u8 *ts = p + i;
+
+		if (ts[0] != 0x47 || !(ts[3] & 0xc0))
+			continue;
+		ts[3] &= ~0xc0;
+	}
+}
+
 static void histb_dmx_deliver(struct histb_dmx_input *input,
 			      struct histb_ts_buffer *buffer, u32 offset, u32 len)
 {
 	if (!len)
 		return;
 	input->bytes_done += len;
+	if (input->descrambled_record_mode)
+		histb_dmx_clear_sc(buffer->cpu + offset, len);
 	dvb_dmx_swfilter_packets(&input->demux, buffer->cpu + offset,
 				len / HISTB_TS_PACKET_SIZE);
 }
@@ -2620,12 +2863,7 @@ static int histb_dmx_restore_input_locked(struct histb_dmx_input *input)
 			return -EOPNOTSUPP;
 		histb_dmx_clear_cw_locked(dmx, slot);
 		histb_dmx_update_bits(dmx, HISTB_DMX_CA_ENTROPY, BIT(slot), 0);
-		if (input->ca_cw_valid[index][0])
-			histb_dmx_write_cw_locked(dmx, slot, 0,
-						  input->ca_cw[index][0]);
-		if (input->ca_cw_valid[index][1])
-			histb_dmx_write_cw_locked(dmx, slot, 1,
-						  input->ca_cw[index][1]);
+		histb_dmx_replay_cw_locked(dmx, input, index, slot);
 	}
 
 	for (id = 0; id < HISTB_DMX_HW_CHANNELS; id++) {
