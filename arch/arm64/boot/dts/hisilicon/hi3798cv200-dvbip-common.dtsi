@@ -61,7 +61,7 @@
 		ranges;
 
 		smp_firmware: smp-firmware@11000000 {
-			reg = <0x0 0x11000000 0x0 0x00010000>;
+			reg = <0x0 0x11000000 0x0 0x00040000>;
 			no-map;
 		};
 
