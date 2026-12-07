@@ -1,0 +1,118 @@
+name: Build FiberHome HG680-KB Linux 6.18.y (TF-A BL31 + Legacy)
+
+on:
+  push:
+    branches:
+      - hg680kb-ci
+  workflow_dispatch:
+    inputs:
+      bootargs:
+        description: "Kernel bootargs injected into DTB"
+        required: false
+        default: "console=tty1 console=ttyAMA0,115200 earlycon=pl011,0xf8b00000 root=/dev/mmcblk0p11 rootfstype=btrfs rootflags=subvol=@,compress=zstd:3,ssd,discard=async rootwait rw blkdevparts=mmcblk0:4M(fastboot),4M(bootargs),12M(recovery),4M(deviceinfo),8M(baseparam),8M(pqparam),20M(logo),16M(fastplay),40M(kernel),20M(misc),-(rootfs) loglevel=6 clk_ignore_unused fw_devlink=off net.ifnames=0"
+      mac_address:
+        description: "Ethernet local-mac-address (optional, empty to omit)"
+        required: false
+        default: "c0:36:56:19:93:ef"
+
+jobs:
+  build-hg680kb:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Linux 6.18.y (fork)
+        uses: actions/checkout@v4
+        with:
+          path: linux
+          fetch-depth: 1
+
+      - name: Checkout HiSilicon-Development/build
+        uses: actions/checkout@v4
+        with:
+          repository: HiSilicon-Development/build
+          path: build-scripts
+          fetch-depth: 1
+
+      - name: Checkout HiSilicon-Development/trusted-firmware-a
+        uses: actions/checkout@v4
+        with:
+          repository: HiSilicon-Development/trusted-firmware-a
+          path: trusted-firmware-a
+          fetch-depth: 1
+
+      - name: Install cross-compile and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            clang lld llvm device-tree-compiler kmod ccache
+
+      - name: Setup ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-hg680kb-6.18-${{ github.sha }}
+          restore-keys: |
+            ccache-hg680kb-6.18-
+
+      - name: Build upstream TF-A BL31 (PLAT=hi3798mv310)
+        run: |
+          mkdir -p out/tfa-build
+          make -C trusted-firmware-a \
+            BUILD_BASE="$PWD/out/tfa-build" \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            PLAT=hi3798mv310 \
+            DEBUG=0 LOG_LEVEL=20 \
+            -j"$(nproc)" bl31
+          ls -la out/tfa-build/hi3798mv310/release/bl31.bin
+
+      - name: Configure and build Linux 6.18.y (-Werror)
+        run: |
+          mkdir -p out/kernel
+          make -C linux O="$PWD/out/kernel" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            hi3798mv310_defconfig hg680kb_defconfig
+          linux/scripts/config --file out/kernel/.config \
+            -e WERROR \
+            -e BTRFS_FS \
+            -e BTRFS_FS_POSIX_ACL \
+            -e ZSTD_COMPRESS \
+            -e ZSTD_DECOMPRESS \
+            -m ZRAM \
+            -e ZRAM_BACKEND_ZSTD
+          make -C linux O="$PWD/out/kernel" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          make -C linux O="$PWD/out/kernel" ARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CC="ccache aarch64-linux-gnu-gcc" \
+            -j"$(nproc)" \
+            Image modules hisilicon/hi3798mv310-hg680kb.dtb
+          ccache -s
+
+      - name: Package uImages (TF-A BL31 + legacy) and stripped modules
+        env:
+          BOOTARGS: ${{ inputs.bootargs || 'console=tty1 console=ttyAMA0,115200 earlycon=pl011,0xf8b00000 root=/dev/mmcblk0p11 rootfstype=btrfs rootflags=subvol=@,compress=zstd:3,ssd,discard=async rootwait rw blkdevparts=mmcblk0:4M(fastboot),4M(bootargs),12M(recovery),4M(deviceinfo),8M(baseparam),8M(pqparam),20M(logo),16M(fastplay),40M(kernel),20M(misc),-(rootfs) loglevel=6 clk_ignore_unused fw_devlink=off net.ifnames=0' }}
+          MAC_ADDR: ${{ inputs.mac_address || 'c0:36:56:19:93:ef' }}
+        run: |
+          KREL="$(cat out/kernel/include/config/kernel.release)"
+          echo "KREL=$KREL" >> "$GITHUB_ENV"
+          mkdir -p dist out/mods
+          make -C linux O="$PWD/out/kernel" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            INSTALL_MOD_PATH="$PWD/out/mods" INSTALL_MOD_STRIP=1 modules_install
+          tar -C out/mods/lib/modules -czf "dist/modules-${KREL}.tar.gz" "$KREL"
+          python3 linux/scripts/hg680kb-pack.py \
+            --image out/kernel/arch/arm64/boot/Image \
+            --dtb out/kernel/arch/arm64/boot/dts/hisilicon/hi3798mv310-hg680kb.dtb \
+            --boot-dir build-scripts/boot \
+            --bl31 out/tfa-build/hi3798mv310/release/bl31.bin \
+            --release "$KREL" \
+            --bootargs "$BOOTARGS" \
+            --mac "$MAC_ADDR" \
+            --out-dir dist
+          cp out/kernel/arch/arm64/boot/dts/hisilicon/hi3798mv310-hg680kb.dtb dist/
+          (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload HG680-KB build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hg680kb-${{ env.KREL }}-${{ github.run_number }}
+          path: dist/*
+          retention-days: 30
