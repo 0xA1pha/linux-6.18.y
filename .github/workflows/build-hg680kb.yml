@@ -70,7 +70,8 @@ jobs:
         run: |
           mkdir -p out/kernel
           make -C linux O="$PWD/out/kernel" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-            hi3798mv310_defconfig hg680kb_defconfig
+            hi3798mv310_defconfig
+          cat linux/arch/arm64/configs/hg680kb_defconfig >> out/kernel/.config
           linux/scripts/config --file out/kernel/.config \
             -e WERROR \
             -e BTRFS_FS \
@@ -80,6 +81,13 @@ jobs:
             -m ZRAM \
             -e ZRAM_BACKEND_ZSTD
           make -C linux O="$PWD/out/kernel" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          # Sanity-check critical board/storage/network/multimedia options
+          grep -q '^CONFIG_BTRFS_FS=y$' out/kernel/.config
+          grep -q '^CONFIG_HISI_FEMAC=y$' out/kernel/.config
+          grep -q '^CONFIG_MMC_DW_HI3798MV200=y$' out/kernel/.config
+          grep -q '^CONFIG_DRM_LIMA=m$' out/kernel/.config
+          grep -q '^CONFIG_DRM_HISI_HISTB=m$' out/kernel/.config
+          grep -q '^CONFIG_SND_SOC_HI3798CV200_TIANLAI=m$' out/kernel/.config
           make -C linux O="$PWD/out/kernel" ARCH=arm64 \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CC="ccache aarch64-linux-gnu-gcc" \
