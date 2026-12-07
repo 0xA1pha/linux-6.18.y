@@ -8,6 +8,7 @@ dtb-$(CONFIG_ARCH_HISI) += hi3798cv200-dvbip-1004-mxl214.dtb
 dtb-$(CONFIG_ARCH_HISI) += hi3798cv200-dvbip-1004-r858.dtb
 dtb-$(CONFIG_ARCH_HISI) += hi3798cv200-dvbip-1006.dtb
 dtb-$(CONFIG_ARCH_HISI) += hi3798mv310-hg680ka.dtb
+dtb-$(CONFIG_ARCH_HISI) += hi3798mv310-hg680kb.dtb
 dtb-$(CONFIG_ARCH_HISI) += hi6220-hikey.dtb
 dtb-$(CONFIG_ARCH_HISI) += hip05-d02.dtb
 dtb-$(CONFIG_ARCH_HISI) += hip06-d03.dtb
